@@ -13,13 +13,13 @@
  * @brief  进模式电气时序：等断电 → 上电前拉低 DBG → 等 VCC 上升/稳定 →
  *         保持 1.2s → 释放 DBG
  * @return L1 状态码（vendor.h L1_ST_*）；失败时已把 PB14 恢复为输入
- * @note   在 f2mc_task 上下文运行，可阻塞（最长 ~22s）；可被 ABORT(0x12) 中止
+ * @note   在 f2mc_task 上下文运行，可阻塞（最长约 15s）；可被 ABORT(0x12) 中止
  */
 uint8_t pgmseq_enter(void);
 
 /**
  * @brief  复位运行（RESET_RUN，无 RST 引脚用电源开关实现）：
- *         DBG 拉低主动放电（等 VCC<0.5V 并保持 300ms，保证 POR 深度）→
+ *         DBG 拉低主动放电（等 VCC≤0.5V 并保持 300ms，保证 POR 深度）→
  *         释放 DBG → 上电
  * @return L1 状态码；可被 ABORT(0x12) 中止
  * @note   大 die 目标自然放电慢，浅掉电不触发 POR——不能省放电等待

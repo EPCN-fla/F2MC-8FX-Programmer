@@ -17,6 +17,7 @@
 #include "prog_tasks.h"
 #include "vendor.h"
 #include "cmd.h"
+#include "pwr.h"
 #include "usb_device.h"
 #include "usbd_ctlreq.h"
 
@@ -68,7 +69,7 @@ static uint8_t dap_cfg_desc[] = {
     0x01,                           /* bConfigurationValue */
     0x00,                           /* iConfiguration */
     0x80,                           /* bmAttributes: Bus Powered */
-    0x32,                           /* bMaxPower: 100 mA */
+    0xFA,                           /* bMaxPower: 250 × 2mA，含受控目标支路 */
 
     /* Interface 0: CMSIS-DAP v1 (HID) */
     0x09, 0x04,
@@ -130,6 +131,7 @@ static uint8_t dap_init(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
     USBD_LL_OpenEP(pdev, DAP_BULK_EPOUT_ADDR, USBD_EP_TYPE_BULK, DAP_EP_SIZE);
     pdev->ep_out[DAP_BULK_EPOUT_ADDR & 0xFU].is_used = 1U;
 
+    pwr_usb_budget(RT_TRUE);
     /* 两臂 OUT 接收 */
     USBD_LL_PrepareReceive(pdev, DAP_HID_EPOUT_ADDR, hid_out_buf, DAP_EP_SIZE);
     USBD_LL_PrepareReceive(pdev, DAP_BULK_EPOUT_ADDR, bulk_out_buf, DAP_EP_SIZE);
@@ -142,6 +144,7 @@ static uint8_t dap_deinit(USBD_HandleTypeDef *pdev, uint8_t cfgidx)
 {
     (void)cfgidx;
 
+    pwr_usb_budget(RT_FALSE);
     USBD_LL_CloseEP(pdev, DAP_HID_EPIN_ADDR);
     USBD_LL_CloseEP(pdev, DAP_HID_EPOUT_ADDR);
     USBD_LL_CloseEP(pdev, DAP_BULK_EPIN_ADDR);
@@ -262,7 +265,8 @@ static void peek_abort(const uint8_t *dap_pkt, uint32_t len)
  */
 static uint8_t dap_data_out(USBD_HandleTypeDef *pdev, uint8_t epnum)
 {
-    uint8_t msg[CMD_MSG_SIZE];
+    /* 短包未接收的尾部不能残留上一包的一次性授权字节。 */
+    uint8_t msg[CMD_MSG_SIZE] = {0};
     uint32_t rxlen;
 
     rxlen = USBD_LL_GetRxDataSize(pdev, epnum);

@@ -26,6 +26,7 @@
 #include "usbd_customhid.h"
 
 /* USER CODE BEGIN Includes */
+#include "pwr.h"
 
 /* USER CODE END Includes */
 
@@ -202,6 +203,7 @@ void HAL_PCD_SuspendCallback(PCD_HandleTypeDef *hpcd)
   USBD_LL_Suspend((USBD_HandleTypeDef*)hpcd->pData);
   /* Enter in STOP mode. */
   /* USER CODE BEGIN 2 */
+  pwr_usb_budget(RT_FALSE);
   if (hpcd->Init.low_power_enable)
   {
     /* Set SLEEPDEEP bit and SleepOnExit of Cortex System Control Register. */
@@ -223,6 +225,8 @@ void HAL_PCD_ResumeCallback(PCD_HandleTypeDef *hpcd)
 #endif /* USE_HAL_PCD_REGISTER_CALLBACKS */
 {
   /* USER CODE BEGIN 3 */
+  if (((USBD_HandleTypeDef *)hpcd->pData)->dev_old_state == USBD_STATE_CONFIGURED)
+    pwr_usb_budget(RT_TRUE); /* 仅恢复授权，不自动打开目标电源 */
 
   /* USER CODE END 3 */
   USBD_LL_Resume((USBD_HandleTypeDef*)hpcd->pData);

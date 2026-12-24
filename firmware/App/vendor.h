@@ -18,7 +18,7 @@
 /** @name L1 命令字（通信协议约定 §3.1）
  * @{ */
 #define L1_CMD_PING             0x01U   /**< 连通性/版本 */
-#define L1_CMD_SET_POWER        0x02U   /**< 目标电源控制（无 MOSFET，恒 UNSUPPORTED） */
+#define L1_CMD_SET_POWER        0x02U   /**< 目标电源控制 */
 #define L1_CMD_ENTER_PGM        0x03U   /**< 进入编程模式（电气时序+握手+时钟修改） */
 #define L1_CMD_ERASE            0x04U   /**< 擦除（SYNCED=pre-init 式；RW=读写模式内） */
 #define L1_CMD_FLASH_INIT       0x05U   /**< 下载 INIT_DA_BIN 并切 500K */
@@ -29,13 +29,14 @@
 #define L1_CMD_READ_DATA        0x0AU   /**< 读数据（≤56B/包） */
 #define L1_CMD_CR_TRIM_WRITE    0x0BU   /**< CR 校准写（真机 DA 不实现，回 ACK_ERROR） */
 #define L1_CMD_QUIT             0x0CU   /**< 退出读写模式 */
-#define L1_CMD_RESET_RUN        0x0DU   /**< 复位运行（无 RST 引脚，恒 UNSUPPORTED+回 IDLE） */
+#define L1_CMD_RESET_RUN        0x0DU   /**< 复位运行（断电重启） */
 #define L1_CMD_GET_STATE        0x0EU   /**< 查询状态机/最后错误 */
 #define L1_CMD_WRITE_SECURE     0x0FU   /**< 写安全锁（0xFFFC=0x01） */
 #define L1_CMD_SEND_BREAK       0x10U   /**< 发送 UART Break（通信恢复） */
 #define L1_CMD_DISCONNECT       0x11U   /**< 上位机断开通知（LED 灭+回 IDLE） */
 #define L1_CMD_ABORT            0x12U   /**< 强制中止当前长操作（带外生效） */
 #define L1_CMD_SET_CHIP         0x13U   /**< 下发型号名（ASCII ≤24B）：固件按系列匹配内嵌 DA */
+#define L1_CMD_GET_POWER        0x14U   /**< 只读：grade + mV/erase_min/erase_max (u16LE) */
 /** @} */
 
 /** @name L1 状态码（通信协议约定 §3.3）
@@ -53,10 +54,12 @@
 #define L1_ST_UNSUPPORTED       0x0AU   /**< 硬件/固件不支持 */
 #define L1_ST_ABORTED           0x0BU   /**< 操作被 ABORT(0x12) 中止 */
 #define L1_ST_PWR_FAULT         0x0CU   /**< 目标电源异常（过载/短路/未接），已自动关断 */
+#define L1_ST_PWR_CONFIRM       0x0DU   /**< 严重欠压，未发 L2；DATA 为 mV (u16LE) */
 /** @} */
 
 /** @brief 单包应用载荷上限（v1/v2 两通道取最小余量，通信协议约定 §1） */
 #define L1_MAX_PAYLOAD          56U
+#define L1_PWR_AUTH             0xA5U   /**< 仅附于本次擦写命令载荷末尾 */
 
 /**
  * @brief  CMSIS-DAP vendor 命令入口（强符号覆盖 DAP.c 的 __WEAK 实现）
