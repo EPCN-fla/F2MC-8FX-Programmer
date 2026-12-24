@@ -306,13 +306,18 @@ static uint8_t cmd_execute_inner(uint8_t cmd, const uint8_t *payload,
     case L1_CMD_WRITE_BEGIN:
         if (g_state != PROG_ST_RW)
             return set_err(L1_ST_STATE_ERROR);
+        /* 新 BEGIN 取代旧事务，即使本次参数错误也不得继续提交旧缓冲。 */
+        s_wr_len = s_wr_off = 0U;
         if (len != 4U)
             return set_err(L1_ST_BAD_PARAM);
-        s_wr_len = be16(payload + 2);
-        if ((s_wr_len == 0U) || (s_wr_len > WR_BUF_SIZE))
-            return set_err(L1_ST_BAD_PARAM);
-        s_wr_addr = be16(payload);
-        s_wr_off = 0U;
+        {
+            uint16_t addr = be16(payload);
+            uint16_t size = be16(payload + 2);
+            if (size == 0U || size > WR_BUF_SIZE || (uint32_t)addr + size > 0x10000U)
+                return set_err(L1_ST_BAD_PARAM);
+            s_wr_addr = addr;
+            s_wr_len = size;
+        }
         return L1_ST_OK;
 
     case L1_CMD_WRITE_DATA:
@@ -332,20 +337,21 @@ static uint8_t cmd_execute_inner(uint8_t cmd, const uint8_t *payload,
     case L1_CMD_READ_BEGIN:
         if (g_state != PROG_ST_RW)
             return set_err(L1_ST_STATE_ERROR);
+        s_rd_len = s_rd_off = 0U;
         if (len != 4U)
             return set_err(L1_ST_BAD_PARAM);
         {
+            uint16_t addr = be16(payload);
             uint16_t rlen = be16(payload + 2);
             uint8_t st;
-            if ((rlen == 0U) || (rlen > RD_BUF_SIZE))
+            if (rlen == 0U || rlen > RD_BUF_SIZE || (uint32_t)addr + rlen > 0x10000U)
                 return set_err(L1_ST_BAD_PARAM);
             st = pwr_check();
-            if (st == L1_ST_OK) st = new8fx_read_mem(be16(payload), s_rd_buf, rlen);
+            if (st == L1_ST_OK) st = new8fx_read_mem(addr, s_rd_buf, rlen);
             if (st == L1_ST_OK) st = pwr_check();
             if (st != L1_ST_OK)
                 return set_err(st);
             s_rd_len = rlen;
-            s_rd_off = 0U;
         }
         return L1_ST_OK;
 
@@ -374,6 +380,7 @@ static uint8_t cmd_execute_inner(uint8_t cmd, const uint8_t *payload,
             return set_err(L1_ST_STATE_ERROR);
         {
             uint8_t st = new8fx_quit();
+            invalidate_session();
             if (st == L1_ST_OK)
                 g_state = PROG_ST_SYNCED;
             return set_err(st);

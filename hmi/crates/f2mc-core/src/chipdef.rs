@@ -23,6 +23,23 @@ pub struct ChipDef {
 }
 
 impl ChipDef {
+    /// 型号库也包含非 Flash 器件及需要其他电压的系列，不能只凭有地址表就上电。
+    pub fn interface_error(&self) -> Option<&'static str> {
+        use crate::i18n::tr;
+        if self.fram {
+            Some(tr("FRAM/mask devices do not support New8FX serial programming",
+                    "FRAM/掩膜器件不支持 New8FX 串行烧录"))
+        } else {
+            match self.name.get(5..7) {
+                Some("31" | "35" | "37") => Some(tr(
+                    "This series cannot use the fixed 5 V output", "该系列不适用本板固定 5 V 输出")),
+                Some("20" | "21" | "22") => Some(tr(
+                    "This series requires a 10 V RSTX supply", "该系列需要本板不具备的 10 V RSTX 电源")),
+                _ => None,
+            }
+        }
+    }
+
     pub fn flash_ranges(&self) -> &[RangeInclusive<u32>] {
         &self.ranges
     }

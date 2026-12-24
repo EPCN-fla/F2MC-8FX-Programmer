@@ -250,12 +250,10 @@ impl<T: DapTransport> F2mcClient<T> {
     /// 每次操作前调用一次即可（固件在 DISCONNECT 前保持匹配结果）。
     pub fn set_chip(&mut self, chip_name: &str) -> Result<()> {
         let name = chip_name.to_ascii_uppercase();
-        if matches!(name.strip_prefix("MB95F").and_then(|s| s.get(..2)),
-                    Some("31" | "35" | "37" | "20" | "21" | "22")) {
-            return Err(ProgError::BadParam(tr_format!(
-                "{name} cannot use this fixed 5 V serial interface without a 10 V RSTX supply",
-                "{name} 不适用本板固定 5V、无 10V RSTX 的串行编程接口"
-            )));
+        let chip = crate::chipdef::by_name(&name).ok_or_else(||
+            ProgError::BadParam(tr_format!("Unknown chip: {name}", "未知型号：{name}")))?;
+        if let Some(reason) = chip.interface_error() {
+            return Err(ProgError::BadParam(format!("{name}: {reason}")));
         }
         vendor::transact(
             &mut self.t,

@@ -995,9 +995,9 @@ impl F2mcStudioApp {
                             .size(10.0)
                             .color(theme.text_dim),
                     );
-                    if cur.fram {
+                    if let Some(reason) = cur.interface_error() {
                         ui.label(
-                            RichText::new(tr("FRAM/mask device: serial programming not supported", "[!] FRAM/掩膜器件，New8FX 串行烧录不适用"))
+                            RichText::new(reason)
                                 .size(10.0)
                                 .color(theme.warn),
                         );
@@ -1087,7 +1087,7 @@ impl F2mcStudioApp {
 
                 // ---------------- 操作区 ----------------
                 widgets::group(ui, &theme, tr("Operations", "操作"), |ui| {
-                    let can_op = connected && !busy;
+                    let can_op = connected && !busy && chips()[self.chip_idx].interface_error().is_none();
                     let has_img = self.image.is_some();
                     let can_burn = can_op && has_img && self.reset_after.is_some();
 
@@ -1149,7 +1149,7 @@ impl F2mcStudioApp {
                             self.begin_job(UiCommand::ResetRun);
                         }
                         if ui
-                            .add_enabled(can_op, button(tr("Power off", "断电"), power_width))
+                            .add_enabled(connected && !busy, button(tr("Power off", "断电"), power_width))
                             .on_hover_text(tr("Switch off target power and return to idle", "断开目标供电（状态机复位 IDLE）"))
                             .clicked()
                         {
