@@ -5,7 +5,7 @@
  * 帧格式（CMSIS-DAP vendor 命令 ID_DAP_Vendor0 通道）：
  *   请求:  [0x80] [CMD] [LEN_L] [LEN_H] [PAYLOAD(LEN ≤ 56 B)]
  *   响应:  [0x80] [STATUS] [DATA...]
- * 多字节整数一律小端。
+ * 帧头 LEN 和电压字段为小端；载荷中的目标地址和读写块长为大端。
  */
 #ifndef __VENDOR_H__
 #define __VENDOR_H__
