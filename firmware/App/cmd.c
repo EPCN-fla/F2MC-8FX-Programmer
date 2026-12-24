@@ -15,6 +15,7 @@
 #include "new8fx.h"
 #include "pgmseq.h"
 #include "pwr.h"
+#include "f2mc_hw.h"
 #include "wire.h"
 #include "led.h"
 #include "rtt_log.h"
@@ -46,6 +47,14 @@ static uint16_t s_rd_len, s_rd_off;
 prog_state_t cmd_get_state(void)          { return g_state; }
 void         cmd_set_state(prog_state_t st) { g_state = st; }
 uint8_t      cmd_get_last_error(void)     { return g_last_error; }
+
+/* 断电或目标失步后，旧 RW 分块及上次锁状态都不再代表当前芯片。 */
+static void invalidate_session(void)
+{
+    g_state = PROG_ST_IDLE;
+    g_last_error = L1_ST_OK;
+    s_wr_len = s_wr_off = s_rd_len = s_rd_off = 0U;
+}
 
 /** @brief 记录非 OK 错误码并原样返回（set-and-return 惯用法） */
 static uint8_t set_err(uint8_t err)
@@ -86,6 +95,70 @@ static int is_engine_cmd(uint8_t cmd)
     }
 }
 
+static void put_le16(uint8_t *p, uint16_t value)
+{
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+}
+
+/* 四种擦写命令共用一次性授权。先做 L1 预检，再由 L2 在真正发送前复测。 */
+static uint8_t execute_write(uint8_t cmd, const uint8_t *payload, uint16_t len,
+                             uint8_t *rsp, uint16_t *rsp_len)
+{
+    const rt_bool_t rw = (g_state == PROG_ST_RW);
+    const uint16_t base = cmd == L1_CMD_ERASE ? 2U : cmd == L1_CMD_CR_TRIM_WRITE ? 3U : 0U;
+    pwr_write_t op = {0};
+    if (len == base + 1U && payload[base] == L1_PWR_AUTH)
+        op.authorized = RT_TRUE;
+    else if (len != base)
+        return set_err(L1_ST_BAD_PARAM);
+    if (!rw && !(cmd == L1_CMD_ERASE && g_state == PROG_ST_SYNCED))
+        return set_err(L1_ST_STATE_ERROR);
+    if (cmd == L1_CMD_WRITE_COMMIT && (s_wr_len == 0U || s_wr_off != s_wr_len))
+        return set_err(L1_ST_STATE_ERROR);
+    if (cmd == L1_CMD_ERASE) pwr_clear_erase_range();
+
+    uint8_t st = pwr_check_write(&op);
+    if (st == L1_ST_OK)
+    {
+        switch (cmd)
+        {
+        case L1_CMD_ERASE:
+            st = rw ? new8fx_erase_post(be16(payload), &op) : new8fx_erase_preinit(be16(payload), &op);
+            break;
+        case L1_CMD_WRITE_COMMIT:
+            st = new8fx_write_mem(s_wr_addr, s_wr_buf, s_wr_len, &op);
+            break;
+        case L1_CMD_CR_TRIM_WRITE:
+            st = new8fx_cr_trim_write(be16(payload), payload[2], &op);
+            break;
+        case L1_CMD_WRITE_SECURE:
+        {
+            const uint8_t one = 0x01U;
+            st = new8fx_write_mem(SECURE_ADDR, &one, 1U, &op);
+            break;
+        }
+        default:
+            return set_err(L1_ST_BAD_PARAM);
+        }
+    }
+    if (st == L1_ST_PWR_CONFIRM)
+    {
+        /* 本条尚未发过 L2。保留会话、锁状态和完整的 WRITE 缓冲供确认后提交。 */
+        put_le16(rsp, op.mv);
+        *rsp_len = 2U;
+        return st;
+    }
+    if (cmd == L1_CMD_ERASE)
+    {
+        /* 超时不代表未擦除。禁止在旧会话上继续，下一次必须冷进入。 */
+        invalidate_session();
+        if (st == L1_ST_OK) g_state = rw ? PROG_ST_RW : PROG_ST_ERASED;
+    }
+    if (cmd == L1_CMD_WRITE_COMMIT) s_wr_len = s_wr_off = 0U;
+    return set_err(st);
+}
+
 /**
  * @brief 命令分发主体（不含钩子；钩子见 cmd_execute）
  * @copydetails cmd_execute
@@ -113,11 +186,26 @@ static uint8_t cmd_execute_inner(uint8_t cmd, const uint8_t *payload,
         *rsp_len = 2U;
         return L1_ST_OK;
 
+    case L1_CMD_GET_POWER:
+    {
+        if (len != 0U) return L1_ST_BAD_PARAM;
+        uint32_t mv = pwr_vcc_mv();
+        uint16_t min_mv, max_mv;
+        pwr_erase_range(&min_mv, &max_mv);
+        rsp[0] = (uint8_t)pwr_grade(mv);
+        put_le16(rsp + 1, mv == PWR_ADC_ERROR ? UINT16_MAX : (uint16_t)mv);
+        put_le16(rsp + 3, min_mv);
+        put_le16(rsp + 5, max_mv);
+        *rsp_len = 7U;
+        return L1_ST_OK;
+    }
+
     case L1_CMD_DISCONNECT:
         /* 上位机断开通知（通信协议约定 §3.1）：LED 熄灭 + 状态机复位 IDLE。
          * 目标侧状态不变；重连后从 ENTER_PGM 重新开始。DA 型号匹配复位到
          * 默认（避免上个会话的型号数据误用；重连后上位机重新 SET_CHIP）。 */
-        g_state = PROG_ST_IDLE;
+        invalidate_session();
+        pwr_clear_erase_range();
         new8fx_da_clear();
         led_notify_host_disconnect();
         return L1_ST_OK;
@@ -128,17 +216,10 @@ static uint8_t cmd_execute_inner(uint8_t cmd, const uint8_t *payload,
         return L1_ST_OK;
 
     case L1_CMD_SET_POWER:
-        /* F2MC-LINK v1.1 电源开关（EL817+SS8050，PA8=PWR_EN）：payload[0] 0=断电/1=上电。
-         * 上电带 3s 上升确认，过载/未接自动关断回 PWR_FAULT；
-         * 断电时目标已失电，状态机复位 IDLE（通信协议约定 §3.2）。 */
-        if (len < 1U)
+        if (len != 1U || payload[0] > 1U)
             return L1_ST_BAD_PARAM;
-        {
-            uint8_t prc = pwr_switch(payload[0] != 0U);
-            if (prc == L1_ST_OK && payload[0] == 0U)
-                g_state = PROG_ST_IDLE;
-            return prc;
-        }
+        invalidate_session();
+        return set_err(pwr_switch(payload[0] != 0U));
 
     case L1_CMD_RESET_RUN:
         /* 无 RST 引脚（PA1 已舍弃）：用目标电源开关复位运行——断电→主动放电
@@ -148,7 +229,7 @@ static uint8_t cmd_execute_inner(uint8_t cmd, const uint8_t *payload,
          * 响应 DATA[0] = 复位能力：0=原生（复位引脚）/ 1=模拟（断电+上电，
          * 兼容模式）——本板恒为模拟；更旧固件恒回 UNSUPPORTED（上位机
          * 自行 set_power 断电上电兜底）。 */
-        g_state = PROG_ST_IDLE;
+        invalidate_session();
         {
             uint8_t st = pgmseq_power_cycle_run();
             if (st == L1_ST_OK)
@@ -181,30 +262,25 @@ static uint8_t cmd_execute_inner(uint8_t cmd, const uint8_t *payload,
          * 无需上位机先 RESET_RUN/QUIT 归位——带电重进路径因此不再依赖
          * QUIT 帧（DA 退出）与多余电源循环，规避"保持编程模式后再烧录卡死"。 */
         {
+            invalidate_session();
             uint8_t st = new8fx_enter_pgm();
             /* 握手成功即 SYNCED——安全锁目标（clock_mod 回 0xFD）也允许
              * 进入 SYNCED 做整片擦除解锁（固件使用说明 §2.9 流程） */
             if ((st == L1_ST_OK) || (st == L1_ST_SECURITY_LOCKED))
                 g_state = PROG_ST_SYNCED;
+            else
+            {
+                (void)pwr_switch(RT_FALSE);
+                rt_pin_mode(DBG_TX_PIN, PIN_MODE_INPUT);
+            }
             return set_err(st);
         }
 
     case L1_CMD_ERASE:
-        if (len != 2U)
-            return set_err(L1_ST_BAD_PARAM);
-        if (g_state == PROG_ST_SYNCED)
-        {
-            /* pre-init 擦除（62500，固件使用说明 §2.4） */
-            uint8_t st = new8fx_erase_preinit(be16(payload));
-            if (st == L1_ST_OK)
-                g_state = PROG_ST_ERASED;
-            return set_err(st);
-        }
-        if (g_state == PROG_ST_RW)
-            /* 读写模式内擦除（500K，固件使用说明 §2.4）；状态保持 RW_MODE——
-             * 烧录完成后上位机可直接再擦（通信协议约定 §3.2） */
-            return set_err(new8fx_erase_post(be16(payload)));
-        return set_err(L1_ST_STATE_ERROR);
+    case L1_CMD_WRITE_COMMIT:
+    case L1_CMD_CR_TRIM_WRITE:
+    case L1_CMD_WRITE_SECURE:
+        return execute_write(cmd, payload, len, rsp, rsp_len);
 
     case L1_CMD_FLASH_INIT:
         /* SYNCED 也允许：仅校验/读取流程不能先擦除（会毁数据），
@@ -216,7 +292,10 @@ static uint8_t cmd_execute_inner(uint8_t cmd, const uint8_t *payload,
             LOGW("flash_init: XX/YY=%02x/%02x (expect 02/7C for MB95630H)\n",
                  payload[0], payload[1]);
         {
-            uint8_t st = new8fx_flash_init();
+            invalidate_session();
+            uint8_t st = pwr_check();
+            if (st == L1_ST_OK) st = new8fx_flash_init();
+            if (st == L1_ST_OK) st = pwr_check();
             if (st == L1_ST_OK)
                 g_state = PROG_ST_RW;
             return set_err(st);
@@ -248,17 +327,6 @@ static uint8_t cmd_execute_inner(uint8_t cmd, const uint8_t *payload,
         s_wr_off = (uint16_t)(s_wr_off + len);
         return L1_ST_OK;
 
-    case L1_CMD_WRITE_COMMIT:
-        if (g_state != PROG_ST_RW)
-            return set_err(L1_ST_STATE_ERROR);
-        if ((s_wr_len == 0U) || (s_wr_off != s_wr_len))
-            return set_err(L1_ST_STATE_ERROR);   /* 数据未收满 */
-        {
-            uint8_t st = new8fx_write_mem(s_wr_addr, s_wr_buf, s_wr_len);
-            s_wr_len = s_wr_off = 0U;
-            return set_err(st);
-        }
-
     /* ---- 读两段 ---- */
 
     case L1_CMD_READ_BEGIN:
@@ -271,7 +339,9 @@ static uint8_t cmd_execute_inner(uint8_t cmd, const uint8_t *payload,
             uint8_t st;
             if ((rlen == 0U) || (rlen > RD_BUF_SIZE))
                 return set_err(L1_ST_BAD_PARAM);
-            st = new8fx_read_mem(be16(payload), s_rd_buf, rlen);
+            st = pwr_check();
+            if (st == L1_ST_OK) st = new8fx_read_mem(be16(payload), s_rd_buf, rlen);
+            if (st == L1_ST_OK) st = pwr_check();
             if (st != L1_ST_OK)
                 return set_err(st);
             s_rd_len = rlen;
@@ -299,13 +369,6 @@ static uint8_t cmd_execute_inner(uint8_t cmd, const uint8_t *payload,
 
     /* ---- 其他 RW 命令 ---- */
 
-    case L1_CMD_CR_TRIM_WRITE:
-        if (g_state != PROG_ST_RW)
-            return set_err(L1_ST_STATE_ERROR);
-        if (len != 3U)
-            return set_err(L1_ST_BAD_PARAM);
-        return set_err(new8fx_cr_trim_write(be16(payload), payload[2]));
-
     case L1_CMD_QUIT:
         if (g_state != PROG_ST_RW)
             return set_err(L1_ST_STATE_ERROR);
@@ -314,15 +377,6 @@ static uint8_t cmd_execute_inner(uint8_t cmd, const uint8_t *payload,
             if (st == L1_ST_OK)
                 g_state = PROG_ST_SYNCED;
             return set_err(st);
-        }
-
-    case L1_CMD_WRITE_SECURE:
-        if (g_state != PROG_ST_RW)
-            return set_err(L1_ST_STATE_ERROR);
-        {
-            /* 向 0xFFFC 写 0x01（固件使用说明 §2.9）；断电或 QUIT 后生效 */
-            uint8_t one = 0x01U;
-            return set_err(new8fx_write_mem(SECURE_ADDR, &one, 1U));
         }
 
     default:
@@ -339,6 +393,8 @@ uint8_t cmd_execute(uint8_t cmd, const uint8_t *payload, uint16_t len,
      * ENTER_PGM 执行期 0.5Hz（等目标上电/握手），引擎命令执行期 2Hz，
      * 命令结束回 SOLID。TIM1 硬件 PWM 驱动，模式切换即时生效。 */
     cmd_clear_abort();   /* 消耗本次 ABORT；运行中的命令不受影响（已过入口） */
+    if (pwr_take_loss())
+        invalidate_session();
     led_notify_host_cmd();
     if (cmd == L1_CMD_ENTER_PGM)
         led_set_mode(LED_MODE_SLOW);
@@ -346,6 +402,12 @@ uint8_t cmd_execute(uint8_t cmd, const uint8_t *payload, uint16_t len,
         led_set_mode(LED_MODE_FAST);
 
     rc = cmd_execute_inner(cmd, payload, len, rsp, rsp_len);
+    if (rc == L1_ST_PWR_FAULT)
+    {
+        invalidate_session();
+        (void)pwr_switch(RT_FALSE);
+        set_err(rc);
+    }
 
     if ((cmd == L1_CMD_ENTER_PGM) || (is_engine_cmd(cmd) != 0))
         led_set_mode(LED_MODE_SOLID);
