@@ -1,37 +1,39 @@
-/**
- * @file pwr.h
- * @brief 目标电源控制 + VCC 检测
- *
- * 控制：PA8=PWR_EN 驱动 EL817+SS8050 光电管开关（F2MC-LINK v1.1，通流上限 ~50mA）；
- * 检测：PB0=ADC1_IN8（4.7k:4.7k 分压，采样点在开关后，HAL ADC 轮询）。
- */
+/** @file pwr.h  PA8=PWR_EN；PB0=ADC1_IN8（开关后 4.7k:4.7k 分压）。 */
 #ifndef PWR_H
 #define PWR_H
-
 #include <stdint.h>
 #include <rtthread.h>
 
-/** @brief ADC 校准 + PWR_EN 归位低（rt_application_init 调用一次） */
 void     pwr_init(void);
-/** @brief 读取当前目标 VCC（mV，已乘分压比 ×2） */
+/** USB ISR：配置生效/挂起/撤销。恢复授权不会自动重启目标。 */
+void     pwr_usb_budget(rt_bool_t allowed);
+/** f2mc_task 每条命令前消费一次掉电事件。 */
+rt_bool_t pwr_take_loss(void);
+#define PWR_ADC_ERROR UINT32_MAX
+/** 返回目标 mV 或 PWR_ADC_ERROR（不代表断电）。 */
 uint32_t pwr_vcc_mv(void);
-/**
- * @brief  目标电源开关
- * @param  on RT_TRUE=上电（等 VCC 上升 >2.5V 确认，3s 未达判过载/未接→自动关断）
- *            RT_FALSE=断电
- * @return L1_ST_OK / L1_ST_PWR_FAULT（上电失败，已自动关断）
- */
-uint8_t  pwr_switch(rt_bool_t on);
-/**
- * @brief  等 VCC 上升到 > VCC_ON_MV
- * @param  timeout_ms 超时
- * @return RT_EOK / -RT_ETIMEOUT / PWR_E_ABORT（被 ABORT(0x12) 中止）
- */
-rt_err_t pwr_wait_on(uint32_t timeout_ms);
-/** @brief 等 VCC 跌落到 < VCC_OFF_MV（返回值同 pwr_wait_on） */
-rt_err_t pwr_wait_off(uint32_t timeout_ms);
+typedef enum {
+    PWR_OFF = 0, PWR_NORMAL = 1, PWR_DROP = 2, PWR_WARNING = 3,
+    PWR_SEVERE = 4, PWR_TOO_LOW = 5, PWR_TOO_HIGH = 6, PWR_ADC_FAULT = 7
+} pwr_grade_t;
 
-/** @brief pwr_wait_* 被 ABORT 中止的返回码 */
-#define PWR_E_ABORT     ((rt_err_t)(-2))
+/* 生命周期限于单条 L1 命令。发出任意 L2 帧后都不再允许返回可重试的确认请求。 */
+typedef struct {
+    rt_bool_t authorized;
+    rt_bool_t started;
+    uint16_t mv;
+} pwr_write_t;
 
+pwr_grade_t pwr_grade(uint32_t mv);
+void pwr_clear_erase_range(void);
+void pwr_erase_range(uint16_t *min_mv, uint16_t *max_mv);
+/** 以下接口返回 L1 状态码；检查电压本身不改变供电。 */
+uint8_t pwr_check_write(pwr_write_t *op);
+uint8_t pwr_check(void);
+uint8_t pwr_switch(rt_bool_t on);  /* 开：3s 内上升且稳定，否则自动关断 */
+uint8_t pwr_discharge(void);       /* 关：10s 内连续 ≤500mV 至少 300ms */
+/** start 成功后须调用 stop，期间禁止其他 ADC 操作。 */
+uint8_t pwr_monitor_start(pwr_write_t *op);
+void    pwr_monitor_sample(void);
+uint8_t pwr_monitor_stop(pwr_write_t *op);
 #endif /* PWR_H */
