@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::error::{ProgError, Result};
+use crate::i18n::tr;
 
 /// 取消令牌（与 flow::CancelToken 同型）
 pub type CancelFlag = Arc<AtomicBool>;
@@ -14,6 +15,19 @@ pub type CancelFlag = Arc<AtomicBool>;
 const ABORT_FRAME: [u8; 4] = [0x80, 0x12, 0x00, 0x00];
 /// 读等待 tick：检查取消令牌的间隔
 const CANCEL_TICK: Duration = Duration::from_millis(100);
+
+// 擦除启动后不可打断或断电，须等同轮校准检查完成。短命令在流程检查点取消。
+fn interruptible(req: &[u8]) -> bool {
+    use crate::proto::cmd;
+    matches!(req, [0x80, cmd::ENTER_PGM | cmd::RESET_RUN | cmd::SET_POWER, ..])
+}
+
+// 固件给原命令和带外 ABORT 各回一包；部分设备只送达其中一包。两包都
+// 不能留给下一条命令，也不能把 ABORT 本身的 OK 当作 ENTER_PGM 成功。
+fn finish_abort(t: &mut dyn DapTransport) -> Result<Vec<u8>> {
+    let _ = t.drain(Duration::from_millis(300))?;
+    Err(ProgError::Cancelled)
+}
 
 /// DAP 传输抽象：发送一个请求包（首字节为命令 ID），返回响应包
 pub trait DapTransport: Send {
@@ -26,14 +40,17 @@ pub trait DapTransport: Send {
     /// 人类可读的通道描述（日志/UI 显示）
     fn describe(&self) -> String;
 
-    /// 设置取消令牌：读等待期间每 100ms 检查一次，置位时立即发送 ABORT(0x12)
+    /// 本次传输已失步，不能再向同一会话发送命令或收取迟到应答。
+    fn requires_reconnect(&self) -> bool { false }
+
+    /// 设置取消令牌：可中止命令在读等待期间每 100ms 检查，置位时发送 ABORT(0x12)
     /// 强制中止固件侧长操作，原命令将以 ABORTED(0x0B) 应答。
     fn set_cancel(&mut self, flag: CancelFlag) {
         let _ = flag;
     }
 
     /// 吸收超时后迟到的响应（超时后不得立即发新命令，先把迟到响应读掉）。
-    /// `Ok(Some)` = 读到迟到包；`Ok(None)` = 无数据。默认实现用于 Mock/模拟器。
+    /// `Ok(Some)` = 读到迟到包；`Ok(None)` = 无数据。
     fn drain(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
         let _ = timeout;
         Ok(None)
@@ -46,6 +63,9 @@ impl<T: DapTransport + ?Sized> DapTransport for Box<T> {
     }
     fn describe(&self) -> String {
         (**self).describe()
+    }
+    fn requires_reconnect(&self) -> bool {
+        (**self).requires_reconnect()
     }
     fn set_cancel(&mut self, flag: CancelFlag) {
         (**self).set_cancel(flag)
@@ -98,7 +118,7 @@ impl std::fmt::Display for DapChannelInfo {
             f,
             "{} | {} | {:04X}:{:04X}",
             self.kind.label(),
-            self.serial.as_deref().unwrap_or("(no serial)"),
+            self.serial.as_deref().unwrap_or_else(|| tr("(no serial)", "（无序列号）")),
             self.vid,
             self.pid
         )
@@ -110,9 +130,16 @@ impl std::fmt::Display for DapChannelInfo {
 ///
 /// @returns 通道列表（可能为空），v2 Bulk 在前、v1 HID 在后
 pub fn enumerate() -> Vec<DapChannelInfo> {
-    let v2 = enumerate_v2();
-    let mut v1 = enumerate_v1();
-    v1.retain(|a| {
+    combine_channels(enumerate_v2(), enumerate_v1(), false)
+}
+
+/// GUI 手动选择通道时保留同一台设备的 HID 接口。不能在任务中跨接口重试。
+pub fn enumerate_interfaces() -> Vec<DapChannelInfo> {
+    combine_channels(enumerate_v2(), enumerate_v1(), true)
+}
+
+fn combine_channels(mut v2: Vec<DapChannelInfo>, mut v1: Vec<DapChannelInfo>, show_both: bool) -> Vec<DapChannelInfo> {
+    v1.retain(|a| show_both || {
         !v2.iter().any(|b| {
             a.vid == b.vid
                 && a.pid == b.pid
@@ -122,9 +149,8 @@ pub fn enumerate() -> Vec<DapChannelInfo> {
                 }
         })
     });
-    let mut out = v2;
-    out.extend(v1);
-    out
+    v2.extend(v1);
+    v2
 }
 
 // ---------------------------------------------------------------- v2 (Bulk)
@@ -263,9 +289,9 @@ impl DapTransport for HidTransport {
         let mut resp = [0u8; 64];
         loop {
             // 取消：立即发 ABORT 强制中止固件长操作（原命令将以 ABORTED 应答）
-            if !self.aborted && self.cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+            if interruptible(request) && !self.aborted && self.cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
                 self.aborted = true;
-                tracing::warn!(target: "dap", "cancel: send ABORT(0x12)");
+                tracing::debug!(target: "dap", "cancel: send ABORT(0x12)");
                 self.write_frame(&ABORT_FRAME)?;
             }
             let remain = deadline.saturating_duration_since(Instant::now());
@@ -281,6 +307,7 @@ impl DapTransport for HidTransport {
                 continue; // 该 tick 无数据，继续等到 deadline
             }
             tracing::trace!(target: "dap", "RX {}", hex(&resp[..n]));
+            if self.aborted { return finish_abort(self); }
             return Ok(resp[..n].to_vec());
         }
     }
@@ -310,11 +337,38 @@ impl DapTransport for HidTransport {
 // ---------------------------------------------------------------- v2 实现
 
 /// CMSIS-DAP v2 Bulk 传输（nusb）。FS 包 ≤64B。
-use nusb::transfer::{EndpointType, Queue, RequestBuffer};
+use nusb::transfer::{Completion, EndpointType, Queue, RequestBuffer, TransferError};
+
+/// 只恢复 IN 接收，绝不重发 OUT。Windows 也会把一般 I/O 故障报告为 STALL，
+/// 只有未收到任何数据、没有取消且队列为空时才允许清除一次 halt。
+#[derive(Default)]
+struct BulkReply {
+    cleared: bool,
+}
+
+impl BulkReply {
+    fn accept(
+        &mut self,
+        completion: Completion<Vec<u8>>,
+        can_clear: bool,
+        clear: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<Option<Vec<u8>>> {
+        match completion.status {
+            Ok(()) => Ok(Some(completion.data)),
+            Err(TransferError::Stall) if can_clear && !self.cleared && completion.data.is_empty() => {
+                self.cleared = true;
+                clear().map_err(|e| ProgError::Transport(format!("Bulk IN STALL, clear_halt: {e}")))?;
+                Ok(None)
+            }
+            Err(e) => Err(ProgError::Transport(format!("Bulk IN: {e}"))),
+        }
+    }
+}
 
 /// CMSIS-DAP v2 Bulk 通道：异步端点队列 + 同步超时包装
 pub struct BulkTransport {
     out_q: Queue<Vec<u8>>,
+    desynced: bool,
     in_q: Queue<RequestBuffer>,
     desc: String,
     cancel: Option<CancelFlag>,
@@ -328,8 +382,10 @@ impl BulkTransport {
     pub fn open(info: &DapChannelInfo) -> Result<Self> {
         let dev_info = nusb::list_devices()
             .map_err(|e| ProgError::Transport(format!("nusb list: {e}")))?
-            .find(|d| format!("{}:{}", d.bus_number(), d.device_address()) == info.path)
-            .ok_or_else(|| ProgError::Transport("device gone".into()))?;
+            .find(|d| d.vendor_id() == info.vid && d.product_id() == info.pid
+                && d.serial_number() == info.serial.as_deref()
+                && format!("{}:{}", d.bus_number(), d.device_address()) == info.path)
+            .ok_or_else(|| ProgError::Transport(tr("device gone", "设备已断开").into()))?;
         let dev = dev_info
             .open()
             .map_err(|e| ProgError::Transport(format!("nusb open: {e}")))?;
@@ -350,11 +406,12 @@ impl BulkTransport {
                 }
             }
         }
-        let out_addr = out_addr.ok_or_else(|| ProgError::Transport("no bulk OUT ep".into()))?;
-        let in_addr = in_addr.ok_or_else(|| ProgError::Transport("no bulk IN ep".into()))?;
+        let out_addr = out_addr.ok_or_else(|| ProgError::Transport(tr("no bulk OUT ep", "找不到 Bulk OUT 端点").into()))?;
+        let in_addr = in_addr.ok_or_else(|| ProgError::Transport(tr("no bulk IN ep", "找不到 Bulk IN 端点").into()))?;
 
         Ok(Self {
             out_q: iface.bulk_out_queue(out_addr),
+            desynced: false,
             in_q: iface.bulk_in_queue(in_addr),
             desc: format!("Bulk {} if{}", info.path, info.interface),
             cancel: None,
@@ -365,9 +422,12 @@ impl BulkTransport {
 
 impl DapTransport for BulkTransport {
     fn dap_transfer(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        if self.desynced {
+            return Err(ProgError::Transport(tr("USB out of sync. Reconnect.", "USB 通信失步，请重新连接。").into()));
+        }
         self.aborted = false;
         let cancel = self.cancel.clone();
-        futures_lite::future::block_on(async {
+        let response = futures_lite::future::block_on(async {
             tracing::trace!(target: "dap", "TX {}", hex(request));
             self.out_q.submit(request.to_vec());
             with_timeout(timeout, self.out_q.next_complete())
@@ -375,19 +435,19 @@ impl DapTransport for BulkTransport {
                 .into_result()
                 .map_err(|e| ProgError::Transport(format!("bulk out: {e}")))?;
 
+            let mut reply = BulkReply::default();
             self.in_q.submit(RequestBuffer::new(64));
             let deadline = Instant::now() + timeout;
             loop {
                 // 取消：带外发 ABORT(0x12)，原命令将以 ABORTED 应答
-                if !self.aborted && cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                if interruptible(request) && !self.aborted && cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
                     self.aborted = true;
-                    tracing::warn!(target: "dap", "cancel: send ABORT(0x12)");
+                    tracing::debug!(target: "dap", "cancel: send ABORT(0x12)");
                     self.out_q.submit(ABORT_FRAME.to_vec());
-                    if let Ok(c) =
-                        with_timeout(Duration::from_secs(1), self.out_q.next_complete()).await
-                    {
-                        let _ = c.into_result();
-                    }
+                    with_timeout(Duration::from_secs(1), self.out_q.next_complete())
+                        .await?
+                        .into_result()
+                        .map_err(|e| ProgError::Transport(format!("bulk ABORT: {e}")))?;
                 }
                 let remain = deadline.saturating_duration_since(Instant::now());
                 if remain.is_zero() {
@@ -396,17 +456,38 @@ impl DapTransport for BulkTransport {
                 // 100ms tick 轮询（next_complete 取消安全，丢弃不影响挂起的传输）
                 match with_timeout(remain.min(CANCEL_TICK), self.in_q.next_complete()).await {
                     Ok(c) => {
-                        let buf = c
-                            .into_result()
-                            .map_err(|e| ProgError::Transport(format!("bulk in: {e}")))?;
-                        tracing::trace!(target: "dap", "RX {}", hex(&buf));
-                        return Ok(buf);
+                        let can_clear = !self.aborted && self.in_q.pending() == 0
+                            && !cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
+                        if let Some(buf) = reply.accept(c, can_clear, || self.in_q.clear_halt())? {
+                            tracing::trace!(target: "dap", "RX {}", hex(&buf));
+                            return Ok(buf);
+                        }
+                        // 继续等待同一个请求的回复，沿用原 deadline，不延长物理擦除等待期。
+                        let id = request.get(1).copied().unwrap_or_default();
+                        tracing::debug!(target: "dap", "{} (0x{id:02X}) Bulk IN STALL: {}",
+                            crate::proto::cmd::name(id),
+                            tr("halt cleared; waiting for original response", "已清除端点停滞，仅等待原应答"));
+                        if Instant::now() >= deadline { return Err(ProgError::Timeout); }
+                        self.in_q.submit(RequestBuffer::new(64));
                     }
                     Err(ProgError::Timeout) => continue,
                     Err(e) => return Err(e),
                 }
             }
-        })
+        });
+        if response.is_err() {
+            // next_complete 超时并不取消底层传输。不得让下一条命令消费旧的完成事件。
+            self.desynced = true;
+            self.out_q.cancel_all();
+            self.in_q.cancel_all();
+            let _ = futures_lite::future::block_on(with_timeout(Duration::from_secs(1), async {
+                while self.out_q.pending() > 0 { let _ = self.out_q.next_complete().await; }
+                while self.in_q.pending() > 0 { let _ = self.in_q.next_complete().await; }
+            }));
+            return response;
+        }
+        if self.aborted { return finish_abort(self); }
+        response
     }
 
     fn describe(&self) -> String {
@@ -417,9 +498,19 @@ impl DapTransport for BulkTransport {
         self.cancel = Some(flag);
     }
 
+    fn requires_reconnect(&self) -> bool {
+        self.desynced
+    }
+
     fn drain(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        if self.desynced {
+            return Err(ProgError::Transport(tr("Reconnect the programmer.", "请重新连接编程器。").into()));
+        }
         let r = futures_lite::future::block_on(with_timeout(timeout, async {
-            self.in_q.submit(RequestBuffer::new(64));
+            // 超时只丢弃等待 Future，并未取消此前提交的 IN 请求。
+            if self.in_q.pending() == 0 {
+                self.in_q.submit(RequestBuffer::new(64));
+            }
             let c = self.in_q.next_complete().await;
             c.into_result()
                 .map_err(|e| ProgError::Transport(format!("bulk drain: {e}")))
@@ -428,7 +519,13 @@ impl DapTransport for BulkTransport {
             Ok(Ok(buf)) => Ok(Some(buf)),
             Ok(Err(e)) => Err(e),
             Err(ProgError::Timeout) => {
-                self.in_q.cancel_all(); // 取消未完成的读请求
+                // nusb 的 cancel_all 仍须取回 completion，否则下次命令读到 Cancelled。
+                self.in_q.cancel_all();
+                futures_lite::future::block_on(with_timeout(Duration::from_secs(1), async {
+                    while self.in_q.pending() != 0 {
+                        let _ = self.in_q.next_complete().await;
+                    }
+                }))?;
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -448,51 +545,6 @@ async fn with_timeout<F: std::future::Future>(dur: Duration, fut: F) -> Result<F
     .await
 }
 
-// ---------------------------------------------------------------- Mock（测试用）
-
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ")
-}
-
-/// 脚本化 mock 传输层：按请求返回预置响应
-#[derive(Default)]
-pub struct MockTransport {
-    /// (匹配请求前缀, 响应)；按序匹配第一条命中的规则
-    pub rules: Vec<(Vec<u8>, Vec<u8>)>,
-    /// 已收到的请求（断言用）
-    pub log: Vec<Vec<u8>>,
-    /// 通用默认响应（规则未命中时）：[0x80, 0x00] OK
-    pub default_ok: bool,
-}
-
-impl MockTransport {
-    pub fn new() -> Self {
-        Self { rules: Vec::new(), log: Vec::new(), default_ok: true }
-    }
-
-    /// 规则：对以 `prefix` 开头的请求返回 `resp`
-    pub fn on(mut self, prefix: &[u8], resp: &[u8]) -> Self {
-        self.rules.push((prefix.to_vec(), resp.to_vec()));
-        self
-    }
-}
-
-impl DapTransport for MockTransport {
-    fn dap_transfer(&mut self, request: &[u8], _timeout: Duration) -> Result<Vec<u8>> {
-        self.log.push(request.to_vec());
-        for (prefix, resp) in &self.rules {
-            if request.starts_with(prefix) {
-                return Ok(resp.clone());
-            }
-        }
-        if self.default_ok {
-            Ok(vec![0x80, 0x00])
-        } else {
-            Err(ProgError::Transport(format!("no rule for {request:02X?}")))
-        }
-    }
-
-    fn describe(&self) -> String {
-        "mock".into()
-    }
 }

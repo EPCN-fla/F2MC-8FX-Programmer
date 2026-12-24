@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use crate::error::{ProgError, Result, StatusCode};
 use crate::transport::DapTransport;
+use crate::i18n::tr;
+use crate::proto::cmd;
 
 /// CMSIS-DAP vendor 命令首字节（DAP_Transfer vendor ID 起点）
 pub const ID_DAP_VENDOR0: u8 = 0x80;
@@ -22,9 +24,8 @@ pub const MAX_PAYLOAD: usize = 56;
 /// `None` 时按尾部 0x00 裁剪（仅用于 PING 这类字符串响应）。
 /// @param timeout 单条命令响应等待超时
 /// @returns 响应 DATA 段
-/// @warning 传输层格式错误（首字节≠0x80 / 缺 STATUS / 长度不符）重试一次；
-/// 设备状态码错误不重试；超时也不重试——固件可能仍在执行（如 ENTER_PGM 失败
-/// 路径最长 ~7 s），先吸收迟到响应再上报，避免错位成下一命令的响应。
+/// 只有 PING、GET_STATE 可在传输错误时重试一次。响应丢失并不说明设备
+/// 没执行；ERASE、写入和推进读取游标等命令都不能自动重放。
 pub fn transact<T: DapTransport + ?Sized>(
     t: &mut T,
     cmd: u8,
@@ -46,44 +47,39 @@ pub fn transact<T: DapTransport + ?Sized>(
     req.extend_from_slice(&(payload.len() as u16).to_le_bytes());
     req.extend_from_slice(payload);
 
-    let mut last_err = None;
-    for attempt in 0..2 {
-        match try_once(t, &req, expect_len, timeout) {
-            Ok(data) => return Ok(data),
-            Err(e @ ProgError::DeviceStatus(_)) | Err(e @ ProgError::SecurityLocked) => {
-                // 设备状态码：按协议不得重试
-                return Err(e);
-            }
-            Err(ProgError::Timeout) => {
-                // ⚠ 超时后不得立即重发——固件可能仍在执行
-                // （如 ENTER_PGM 失败路径最长 ~7 s），先吸收迟到响应再上报
-                drain_late(t, cmd);
-                return Err(ProgError::Timeout);
-            }
-            Err(e) => {
-                tracing::warn!(cmd, attempt, "vendor transact retryable error: {e}");
-                drain_late(t, cmd);
-                last_err = Some(e);
+    let mut retried = false;
+    loop {
+        let result = try_once(t, &req, expect_len, timeout);
+        if matches!(result, Err(ProgError::Timeout | ProgError::Transport(_))) {
+            // 传输层已经取消并封锁的队列不能再次 drain，更不能重新提交命令。
+            if t.requires_reconnect() || !drain_late(t, cmd) { return result; }
+            if !retried && matches!(cmd, cmd::PING | cmd::GET_STATE)
+                && matches!(result, Err(ProgError::Transport(_)))
+            {
+                tracing::debug!(cmd, "retrying read-only query");
+                retried = true;
+                continue;
             }
         }
+        return result;
     }
-    Err(last_err.unwrap())
 }
 
 /// 吸收超时/错误后可能迟到的响应，防止错位成下一命令的响应
-fn drain_late<T: DapTransport + ?Sized>(t: &mut T, cmd: u8) {
+fn drain_late<T: DapTransport + ?Sized>(t: &mut T, cmd: u8) -> bool {
     for _ in 0..3 {
         match t.drain(Duration::from_millis(300)) {
             Ok(Some(bytes)) => {
-                tracing::warn!(cmd, "drained late response ({} B)", bytes.len());
+                tracing::debug!(cmd, "drained late response ({} B)", bytes.len());
             }
-            Ok(None) => break,
+            Ok(None) => return true,
             Err(e) => {
                 tracing::warn!(cmd, "drain failed: {e}");
-                break;
+                return false;
             }
         }
     }
+    false // 连续三包后仍不知队列是否清空，不再发请求
 }
 
 fn try_once<T: DapTransport + ?Sized>(
@@ -92,7 +88,17 @@ fn try_once<T: DapTransport + ?Sized>(
     expect_len: Option<usize>,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    let resp = t.dap_transfer(req, timeout)?;
+    let resp = t.dap_transfer(req, timeout).map_err(|err| match err {
+        ProgError::Transport(reason) => {
+            let id = req[1];
+            let name = cmd::name(id);
+            let warning = if matches!(id, cmd::ERASE | cmd::WRITE_COMMIT | cmd::WRITE_SECURE | cmd::CR_TRIM_WRITE) {
+                tr("Result unknown; not replayed. ", "擦写结果未知，未重发。")
+            } else { "" };
+            ProgError::Transport(format!("{name} (0x{id:02X}): {warning}{reason}"))
+        }
+        other => other,
+    })?;
 
     if resp.len() < 2 {
         return Err(ProgError::Transport(format!(
@@ -113,6 +119,19 @@ fn try_once<T: DapTransport + ?Sized>(
         StatusCode::SecurityLocked => return Err(ProgError::SecurityLocked),
         // 原命令被 ABORT(0x12) 中止：映射为用户取消
         StatusCode::Aborted => return Err(ProgError::Cancelled),
+        // 唯一允许确认后提交的拒绝：必须有合法的严重欠压读数，不能猜测短包含义。
+        StatusCode::LowVoltage => {
+            if let [_, _, lo, hi, ..] = resp.as_slice() {
+                let mv = u16::from_le_bytes([*lo, *hi]);
+                if crate::proto::PowerGrade::from_mv(mv) == crate::proto::PowerGrade::Severe {
+                    return Err(ProgError::LowVoltage(mv));
+                }
+            }
+            return Err(ProgError::Transport(tr(
+                "Missing or invalid severe undervoltage reading",
+                "严重欠压响应缺失或电压无效",
+            ).into()));
+        }
         other => return Err(ProgError::DeviceStatus(other)),
     }
 
