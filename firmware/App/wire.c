@@ -37,6 +37,10 @@ static uint32_t s_cpb = CPU_HZ / WIRE_BAUD_62500;   /**< cycles per bit，当前
  * @{ */
 static volatile rt_bool_t s_start_flag;
 static volatile uint32_t  s_start_t0;
+/* 长等待不能屏蔽 SysTick；500K 擦除 ACK 在 EXTI 内采完，不能等任务恢复。 */
+static volatile rt_bool_t s_fast_ack;
+static volatile uint32_t s_fast_result;
+static uint32_t rx8_500k(uint32_t t0, uint32_t qtr);
 /** @} */
 
 static volatile uint32_t  s_exti_hits;  /**< EXTI 触发计数（排障：区分"线上无活动"与"采样解析失败"） */
@@ -109,12 +113,14 @@ void wire_exti_fastpath(void)
 
     if ((EXTI->PR & EXTI_PR_PR12) == 0U)
         return;                     /* 非 PB12 挂起（本工程无其它 EXTI） */
+    EXTI->IMR &= ~EXTI_IMR_MR12;    /* 采样前屏蔽数据位下降沿，防 ISR 重入 */
     EXTI->PR = EXTI_PR_PR12;        /* 清挂起 */
 
+    if (s_fast_ack)
+        s_fast_result = rx8_500k(t, s_cpb / 4U);
     s_start_t0 = t;
     s_start_flag = RT_TRUE;
     s_exti_hits++;
-    EXTI->IMR &= ~EXTI_IMR_MR12;    /* disarm，等任务进入采样窗口 */
 }
 
 /* ------------------------------------------------------------------ */
@@ -283,18 +289,21 @@ static int recv_byte_poll(uint8_t *out, uint32_t timeout_ms)
  * 但线程睡醒再采样会错过整个字节——62500 一字节仅 160µs）；自旋中检查
  * ABORT(0x12) 中止标志。
  */
-static int recv_byte(uint8_t *out, uint32_t timeout_ms)
+static int recv_byte(uint8_t *out, uint32_t timeout_ms, void (*sample)(void))
 {
     uint8_t i;
     uint8_t b = 0U;
     uint32_t t0, old;
     rt_tick_t deadline = rt_tick_get() + rt_tick_from_millisecond(timeout_ms);
 
+    s_fast_ack = (s_cpb <= 288U);
     s_start_flag = RT_FALSE;
     wire_rx_arm();
     while (!s_start_flag)
     {
-        if (cmd_abort_pending() != 0)
+        if (sample != RT_NULL)
+            sample();
+        else if (cmd_abort_pending() != 0)
         {
             wire_rx_disarm();
             return WIRE_E_ABORT;
@@ -306,6 +315,11 @@ static int recv_byte(uint8_t *out, uint32_t timeout_ms)
         }
     }
     s_start_flag = RT_FALSE;
+    if (s_fast_ack)
+    {
+        *out = (uint8_t)s_fast_result;
+        return (s_fast_result & 0x100U) ? 0 : WIRE_E_FRAMING;
+    }
     t0 = s_start_t0;
 
     /* 采样窗口：BASEPRI 屏蔽，禁止 RTOS API；t0+1.5T、2.5T…8.5T 采 8 位 */
@@ -328,6 +342,11 @@ static int recv_byte(uint8_t *out, uint32_t timeout_ms)
 
     *out = b;
     return 0;
+}
+
+int wire_recv_erase(uint8_t *ack, uint32_t timeout_ms, void (*sample)(void))
+{
+    return recv_byte(ack, timeout_ms, sample);
 }
 
 int wire_recv(uint8_t *buf, uint16_t len, uint32_t timeout_ms)
@@ -359,7 +378,7 @@ int wire_recv(uint8_t *buf, uint16_t len, uint32_t timeout_ms)
     for (i = 0U; i < len; i++)
     {
         /* 首字节用调用方超时；后续字节目标间隔很短，给 10 ms 上限 */
-        rc = recv_byte(&buf[i], (i == 0U) ? timeout_ms : 10U);
+        rc = recv_byte(&buf[i], (i == 0U) ? timeout_ms : 10U, RT_NULL);
         if (rc != 0)
             return rc;
     }

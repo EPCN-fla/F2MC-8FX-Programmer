@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 
@@ -26,7 +26,6 @@ anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-os_info = "3"
 serde = { version = "1", features = ["derive"] }
 ron = "0.8"
 # probe-rs 在 T4 加入并 pin 死版本（API 变动频繁）

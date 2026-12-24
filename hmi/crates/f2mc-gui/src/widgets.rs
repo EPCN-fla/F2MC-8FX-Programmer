@@ -5,6 +5,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 
 use egui::{Align2, Color32, FontId, RichText, Stroke, Vec2};
+use f2mc_core::i18n::tr;
 
 // ------------------------------------------------------------- 日志桥（tracing → egui）
 
@@ -25,10 +26,10 @@ impl Level {
     /// 级别短标签（日志行前缀）
     pub fn label(&self) -> &'static str {
         match self {
-            Level::Error => "ERR",
-            Level::Warn => "WRN",
-            Level::Info => "INF",
-            Level::Debug => "DBG",
+            Level::Error => tr("ERR", "错误"),
+            Level::Warn => tr("WRN", "警告"),
+            Level::Info => tr("INF", "信息"),
+            Level::Debug => tr("DBG", "调试"),
         }
     }
     /// 全部级别（过滤器 UI 用）
@@ -64,16 +65,44 @@ impl GuiLayer {
     }
 }
 
-struct MsgVisitor(String);
+#[derive(Default)]
+struct MsgVisitor {
+    text: String,
+    usb: bool,
+    shader: bool,
+}
+
+impl MsgVisitor {
+    fn source(&mut self, target: &str) {
+        // nusb 和 naga 使用 log，经 tracing-log 转发时真实来源在 log.target 字段。
+        match target.split("::").next() {
+            Some("nusb") => self.usb = true,
+            Some("naga") => self.shader = true,
+            _ => {}
+        }
+    }
+
+    fn routine_debug(&self) -> bool {
+        self.shader || (self.usb && (
+            self.text.starts_with("Handling completion for transfer ")
+            || (self.text.starts_with("Submit transfer ") && self.text.contains(" on endpoint ")
+                && (self.text.ends_with(" bytes IN") || self.text.ends_with(" bytes OUT")))
+            || (self.text.starts_with("Transfer ") && self.text.contains(" complete: ")
+                && self.text.ends_with(" bytes transferred"))
+        ))
+    }
+}
 impl tracing::field::Visit for MsgVisitor {
-    fn record_debug(&mut self, _f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
-        if self.0.is_empty() {
-            self.0 = format!("{v:?}");
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        if f.name() == "message" || self.text.is_empty() {
+            self.text = format!("{v:?}");
         }
     }
     fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
-        if f.name() == "message" {
-            self.0 = v.to_string();
+        match f.name() {
+            "message" => self.text = v.to_owned(),
+            "log.target" => self.source(v),
+            _ => {}
         }
     }
 }
@@ -87,22 +116,26 @@ where
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        let level = match *event.metadata().level() {
+        let meta = event.metadata();
+        if *meta.level() == tracing::Level::TRACE {
+            return; // 不转发逐帧 DAP 日志。
+        }
+        let mut v = MsgVisitor::default();
+        v.source(meta.target());
+        event.record(&mut v);
+        // 入队前过滤，不让成功包刷屏或挤占导出记录。失败、STALL 和告警均保留。
+        if v.text.is_empty() || (*meta.level() == tracing::Level::DEBUG && v.routine_debug()) {
+            return;
+        }
+        let target = meta.target();
+        let level = match *meta.level() {
             tracing::Level::ERROR => Level::Error,
             tracing::Level::WARN => Level::Warn,
-            tracing::Level::INFO => Level::Info,
-            tracing::Level::DEBUG => Level::Debug,
-            // TRACE（DAP 帧日志）不转发到 GUI：量大且刷新频繁
-            tracing::Level::TRACE => return,
+            // 功能日志经 UiEvent 汇报；依赖项（含 log 桥）及设备枚举只供调试。
+            tracing::Level::INFO if target == "f2mc_core::flow" => Level::Info,
+            _ => Level::Debug,
         };
-        let mut v = MsgVisitor(String::new());
-        event.record(&mut v);
-        let target = event.metadata().target();
-        let text = if target == "dap" {
-            format!("[dap] {}", v.0)
-        } else {
-            v.0
-        };
+        let text = if target == "dap" { format!("[dap] {}", v.text) } else { v.text };
         if let Ok(tx) = self.tx.lock() {
             let _ = tx.send(LogLine { time: now_stamp(), level, text });
         }
@@ -164,7 +197,11 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) -> Theme {
         let palette = if slot_dark { Theme::dark() } else { Theme::light() };
         let mut visuals = if slot_dark { egui::Visuals::dark() } else { egui::Visuals::light() };
         customize_visuals(&mut visuals, &palette, slot_dark);
-        ctx.set_visuals_of(slot, visuals);
+        ctx.style_mut_of(slot, |style| {
+            style.visuals = visuals;
+            // 避免鼠标经过时浮动滚动条伸缩、淡入淡出并覆盖日志文字。
+            style.spacing.scroll = egui::style::ScrollStyle::solid();
+        });
     }
     t
 }
@@ -177,6 +214,10 @@ fn customize_visuals(visuals: &mut egui::Visuals, t: &Theme, dark: bool) {
     visuals.widgets.hovered.corner_radius = corner;
     visuals.widgets.active.corner_radius = corner;
     visuals.widgets.open.corner_radius = corner;
+    // 鼠标扫过密集控件时只改变颜色，不让背景/边框向相邻控件扩张。
+    visuals.widgets.hovered.expansion = 0.0;
+    visuals.widgets.active.expansion = 0.0;
+    visuals.widgets.open.expansion = 0.0;
     visuals.window_corner_radius = corner;
 
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0f32, t.border);
@@ -215,6 +256,8 @@ pub fn group(ui: &mut egui::Ui, theme: &Theme, title: &str, add: impl FnOnce(&mu
         .corner_radius(egui::CornerRadius::same(2))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
+            // 分组占满父列，不能随文件名、提示文案和语言收缩。
+            ui.set_min_width(ui.available_width());
             ui.label(
                 RichText::new(title)
                     .size(11.0)
@@ -226,16 +269,41 @@ pub fn group(ui: &mut egui::Ui, theme: &Theme, title: &str, add: impl FnOnce(&mu
         });
 }
 
-/// 日志视图（等宽单行 + show_rows 虚拟化，TRC 大量帧日志也不卡）
+/// 右端固定浏览按钮，路径输入框使用剩余空间。返回是否请求打开文件选择器。
+pub fn file_path(ui: &mut egui::Ui, path: &mut String, hint: &str) -> bool {
+    ui.horizontal(|ui| {
+        let width = ui.available_width() - ui.spacing().item_spacing.x - 68.0;
+        ui.add(egui::TextEdit::singleline(path).desired_width(width).hint_text(hint));
+        ui.add_sized(
+            [ui.available_width(), ui.spacing().interact_size.y],
+            egui::Button::new(tr("Browse", "浏览")),
+        ).clicked()
+    }).inner
+}
+
+// show_rows 只按固定步长计算滚动位置。若一条长日志实际换成多行，
+// 贴底时滚动范围会随可见行集合变化，鼠标触发重绘即可造成来回跳动。
+const LOG_ROW_HEIGHT: f32 = 16.0;
+
+fn log_label(text: &str, color: Color32) -> egui::Label {
+    let label = RichText::new(text)
+        .monospace()
+        .size(12.0)
+        .line_height(Some(LOG_ROW_HEIGHT))
+        .color(color);
+    egui::Label::new(label).truncate().selectable(true)
+}
+
+/// 固定单行虚拟列表：悬停查看被省略的长文本，右键复制原始整行。
 pub fn log_view(ui: &mut egui::Ui, theme: &Theme, logs: &VecDeque<LogLine>, min_level: Level) {
     let filtered: Vec<&LogLine> = logs.iter().filter(|l| l.level <= min_level).collect();
-    const ROW_H: f32 = 15.0;
     egui::ScrollArea::vertical()
+        .id_salt("operation_log_history")
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         // 滚动条常显：防止内容高度临界时滚动条出现/消失逐帧翻转（日志抽搐/反复滚动）
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-        .show_rows(ui, ROW_H, filtered.len(), |ui, rows| {
+        .show_rows(ui, LOG_ROW_HEIGHT, filtered.len(), |ui, rows| {
             for i in rows {
                 let line = filtered[i];
                 let color = match line.level {
@@ -244,12 +312,13 @@ pub fn log_view(ui: &mut egui::Ui, theme: &Theme, logs: &VecDeque<LogLine>, min_
                     Level::Info => ui.visuals().text_color(),
                     Level::Debug => theme.text_dim,
                 };
-                ui.label(
-                    RichText::new(format!("{} {} {}", line.time, line.level.label(), line.text))
-                        .monospace()
-                        .size(11.0)
-                        .color(color),
-                );
+                let text = format!("{} {} {}", line.time, line.level.label(), line.text);
+                ui.add(log_label(&text, color)).context_menu(|ui| {
+                    if ui.button(tr("Copy full entry", "复制完整日志行")).clicked() {
+                        ui.ctx().copy_text(text);
+                        ui.close();
+                    }
+                });
             }
         });
 }

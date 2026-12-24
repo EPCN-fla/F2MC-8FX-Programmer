@@ -1,14 +1,15 @@
 # F2MC-8FX-Programmer
 
-富士通 **F2MC-8FX** 系列（MB95630H 等全部 216 款）开源烧录/仿真编程器——自制编程器固件 + Rust 上位机，**同一硬件兼作 STM32 SWD 调试器/烧录器**。
+富士通 **F2MC-8FX** 系列（内置 216 款型号，非全部实测）开源烧录/仿真编程器——自制编程器固件 + Rust 上位机，**同一硬件兼作 STM32 SWD 调试器/烧录器**。
 
 ## 特性
 
 **F2MC-8FX 烧录**（自研 vendor 协议 over CMSIS-DAP）
-- 全部 216 款型号（内置型号库 + 关键词检索），自动识别双 bank Flash 布局
+- 216 款型号（内置型号库 + 关键词检索），按所选型号解析 Flash 地址分段
 - 擦除/烧录/校验/读取，36 KB 全片约 25~40 s；Intel HEX 与 S-record 自动嗅探
-- 安全锁（0xFFFC）写入与自动解锁；NVR 区自动剔除与校验跳过；CR Trimming 失配自动回写
-- 会话保持（连续烧录/校验/读取）、ABORT 秒级强制取消
+- 安全锁（0xFFFC）写入与自动解锁；NVR 区自动剔除与校验跳过；CR Trimming 同片备份与读回检查
+- 固件 v0.3.0 配套 GUI 在顶栏显示 5V_OUT 电压及分级，严重欠压需逐次任务确认，见[上位机使用说明](docs/上位机使用说明.md)
+- 会话保持（连续烧录/校验/读取）、进模式可取消，物理擦除启动后延迟处理取消
 
 **STM32 烧录/仿真**（标准 CMSIS-DAP）
 - 固件内置 ARM 官方 SWD 引擎：probe-rs / OpenOCD / pyOCD 直接识别使用
@@ -24,7 +25,9 @@
 
 ## 快速上手
 
-1. **硬件**：按 `diagram/F2MC-LINK_v1.1.pdf` 打样 F2MC-LINK v1.1 编程器（STM32F103C8T6，自动上电）；
+> **5 V 供电限制**：J1 与 J4 只能接一个 USB 源，禁止将目标自供电与受控输出并联。仅用于允许 5 V 编程的目标。参见[供电排障与恢复](docs/供电排障与恢复.md)；`recover` 将清空用户程序。
+
+1. **硬件**：以 [F2MC-LINK v1.2 原理图](diagram/F2MC-LINK_v1.2.pdf) 为准；[v1.1 原理图](diagram/F2MC-LINK_v1.1.pdf) 仅用于旧板维护。F2MC 接 J2 的 1（受控 5 V）、3（DBG）、5（GND），不要接 2、4；
 2. **固件**：STM32CubeMX 打开 `firmware/F2MC-LINK.ioc` 生成 STM32CubeIDE 工程（ARM-GCC），编译得 `F2MC-LINK.hex`，经板子自身 SWD 口（PA13/PA14）烧录；
 3. **上位机**：`cd hmi && cargo build --release -p f2mc-gui -p f2mc-cli`（产物 `f2mc-programmer-gui.exe` / `f2mc-programmer-cli.exe`）；
 4. **烧录 F2MC**：GUI 选型号 → 拖入 .mhx/.hex → 烧录；或 `f2mc-programmer-cli program app.mhx --chip MB95F636H`；
@@ -50,9 +53,10 @@
 
 ```
 F2MC-8FX-Programmer/
-├── diagram/              # F2MC-LINK v1.1 原理图
+├── diagram/              # F2MC-LINK v1.2 原理图与 v1.1 历史原图
 ├── docs/
 │   ├── references/       # 参考资料
+│   ├── 供电排障与恢复.md
 │   ├── 固件使用说明.md
 │   ├── 上位机使用说明.md
 │   ├── 通信协议约定.md

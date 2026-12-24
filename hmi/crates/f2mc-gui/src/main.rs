@@ -4,12 +4,14 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
+mod backdrop;
 mod settings;
 mod widgets;
 mod worker;
 
 use std::sync::mpsc;
 
+use f2mc_core::i18n::tr;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -21,24 +23,53 @@ fn main() -> eframe::Result<()> {
         .with(widgets::GuiLayer::new(tx_log))
         .init();
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 640.0])
-            .with_min_inner_size([860.0, 560.0])
-            .with_title("F2MC Studio")
+    // 在原生窗口创建前读取一次，首帧就使用用户保存的尺寸和最大化状态。
+    let settings = settings::Settings::load();
+    let mut options = eframe::NativeOptions {
+        viewport: settings.window.viewport()
             // 自带 RGBA 图标，避免 eframe 解码内嵌 PNG（libpng iCCP 警告）
             .with_icon(std::sync::Arc::new(app_icon())),
         ..Default::default()
     };
 
+    if cfg!(target_os = "windows") {
+        configure_windows_presentation(&mut options.wgpu_options);
+    }
+
     eframe::run_native(
         "f2mc-studio",
         options,
         Box::new(move |cc| {
+            // 先载入界面语言，再生成字体诊断日志。
+            let app = app::F2mcStudioApp::from_settings(&cc.egui_ctx, rx_log, settings);
             load_cjk_fonts(&cc.egui_ctx);
-            Ok(Box::new(app::F2mcStudioApp::new(cc, rx_log)))
+            Ok(Box::new(app))
         }),
     )
+}
+
+/// Windows 采用垂直同步的双帧队列。优先硬件 DX12，避免默认选中 Intel Vulkan；
+/// 没有兼容的 DX12 设备时仍可使用其他后端，并尊重手动指定的 WGPU 配置。
+fn configure_windows_presentation(config: &mut eframe::WgpuConfiguration) {
+    use eframe::wgpu::{Backend, DeviceType};
+    config.surface = eframe::SurfaceConfig::HIGH_THROUGHPUT;
+    if std::env::var_os("WGPU_BACKEND").is_some() || std::env::var_os("WGPU_POWER_PREF").is_some() {
+        return;
+    }
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
+        setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+            adapters.iter()
+                .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                .min_by_key(|a| {
+                    let info = a.get_info();
+                    // 避免把 Microsoft Basic Render Driver 排在其他硬件后端之前。
+                    (info.device_type == DeviceType::Cpu, info.backend != Backend::Dx12,
+                     info.device_type != DeviceType::DiscreteGpu)
+                })
+                .cloned()
+                .ok_or_else(|| "No display-compatible GPU adapter".to_owned())
+        }));
+    }
 }
 
 /// 程序化生成 32×32 RGBA 图标（工业蓝底 + 白色 F）
@@ -99,8 +130,8 @@ fn load_cjk_fonts(ctx: &egui::Context) {
                 .push("cjk".into());
         }
         ctx.set_fonts(fonts);
-        tracing::info!("loaded CJK font: {path}");
+        tracing::debug!("{}: {path}", tr("Loaded CJK font", "已加载中日韩字体"));
         return;
     }
-    tracing::warn!("no CJK font found; Chinese text may not render");
+    tracing::warn!("{}", tr("No CJK font found; Chinese text may not render", "未找到中日韩字体，中文可能无法显示"));
 }

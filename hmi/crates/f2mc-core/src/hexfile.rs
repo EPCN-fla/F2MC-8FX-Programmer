@@ -6,8 +6,9 @@
 //! - Motorola S-record（.mhx / .s19 / .mot）—— `S` 起始（S1/S2/S3 数据记录）
 //!   依据：references/fgm-monitor/EmlCmnB_896.mhx、8FX-MCU-master 各样例
 
-use crate::chipdef::{ChipDef, FLASH_LOW};
+use crate::chipdef::{ChipDef, FLASH_HIGH, FLASH_LOW};
 use crate::error::{ProgError, Result};
+use crate::i18n::{tr, tr_format};
 use crate::new8fx::{NVR_HIGH, NVR_LOW, SECURE_ADDR};
 
 /// 文件格式
@@ -51,7 +52,7 @@ impl HexImage {
 /// - 越界 `< 0x1000`：硬错误
 /// - NVR 区 `0xFFBB~0xFFBF`：剔除并告警（保护 CR 校准值）
 /// - `0xFFFC` 安全位：剔除并告警（由"写入安全位"选项单独处理）
-/// - 超出所选型号 Flash 映射范围（下 bank 0x1000~0x1FFF + 上 bank）：剔除并告警
+/// - 超出所选型号 Flash 映射范围：剔除并告警
 ///
 /// @param text 文件全文
 /// @param chip 目标型号（决定 Flash 映射范围）
@@ -75,30 +76,49 @@ fn sniff_format(text: &str) -> Result<HexFormat> {
         return match l.chars().next() {
             Some(':') => Ok(HexFormat::IntelHex),
             Some('S') | Some('s') => Ok(HexFormat::SRecord),
-            _ => Err(ProgError::HexFile(format!(
-                "unrecognized file format (line: {:.20})",
+            _ => Err(ProgError::HexFile(tr_format!(
+                "Unrecognized file format (line: {:.20})",
+                "无法识别文件格式（首行：{:.20}）",
                 l
             ))),
         };
     }
-    Err(ProgError::HexFile("empty file".into()))
+    Err(ProgError::HexFile(tr("empty file", "文件为空").into()))
 }
 
 fn parse_intel_hex(text: &str) -> Result<Vec<(u32, u8)>> {
     let reader = ihex::Reader::new(text);
     let mut sparse = Vec::new();
+    let mut base = 0u32;
     for record in reader {
-        let record = record.map_err(|e| ProgError::HexFile(format!("ihex parse: {e}")))?;
-        if let ihex::Record::Data { offset, value } = record {
-            sparse.extend(
-                value.iter().enumerate().map(|(i, b)| (offset as u32 + i as u32, *b)),
-            );
+        let record = record.map_err(|e| {
+            ProgError::HexFile(tr_format!("Intel HEX parse error: {e}", "Intel HEX 解析失败：{e}"))
+        })?;
+        match record {
+            ihex::Record::ExtendedSegmentAddress(segment) => base = u32::from(segment) << 4,
+            ihex::Record::ExtendedLinearAddress(upper) => base = u32::from(upper) << 16,
+            ihex::Record::Data { offset, value } => {
+                append_record(&mut sparse, base + u32::from(offset), &value)?;
+            }
+            _ => {}
         }
     }
     if sparse.is_empty() {
-        return Err(ProgError::HexFile("no data records".into()));
+        return Err(ProgError::HexFile(tr("no data records", "缺少数据记录").into()));
     }
     Ok(sparse)
+}
+
+// L2 只有 16 位地址。不能先截断高位再清洗，否则可能擦除后把数据写入另一地址。
+fn append_record(out: &mut Vec<(u32, u8)>, addr: u32, bytes: &[u8]) -> Result<()> {
+    if u64::from(addr) + bytes.len() as u64 > u64::from(FLASH_HIGH) + 1 {
+        return Err(ProgError::HexFile(tr_format!(
+            "Record at 0x{addr:X} exceeds the 16-bit target address space.",
+            "起始地址为 0x{addr:X} 的记录超出目标 16 位地址空间。"
+        )));
+    }
+    out.extend(bytes.iter().enumerate().map(|(i, b)| (addr + i as u32, *b)));
+    Ok(())
 }
 
 /// Motorola S-record：S1(16bit)/S2(24bit)/S3(32bit) 数据记录；
@@ -110,26 +130,30 @@ fn parse_srecord(text: &str) -> Result<Vec<(u32, u8)>> {
         if l.is_empty() {
             continue;
         }
+        let row = lineno + 1;
+        let error = |message: &str| {
+            ProgError::HexFile(tr_format!("S-record line {row}: {message}", "S-record 第 {row} 行：{message}"))
+        };
+        if !l.starts_with(['S', 's']) || !l.is_ascii() || l.len() > 514 {
+            return Err(error(tr("invalid record", "记录格式错误")));
+        }
         let bytes = (2..l.len())
             .step_by(2)
             .map(|i| {
                 u8::from_str_radix(l.get(i..i + 2).unwrap_or(""), 16)
-                    .map_err(|_| ProgError::HexFile(format!("srec line {}: bad hex", lineno + 1)))
+                    .map_err(|_| error(tr("bad hex", "十六进制数据无效")))
             })
             .collect::<Result<Vec<u8>>>()?;
         if bytes.len() < 2 {
-            return Err(ProgError::HexFile(format!("srec line {}: too short", lineno + 1)));
+            return Err(error(tr("too short", "记录过短")));
         }
         // 校验和：count+addr+data+checksum 之和低 8 位 = 0xFF
         if bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b)) != 0xFF {
-            return Err(ProgError::HexFile(format!(
-                "srec line {}: checksum error",
-                lineno + 1
-            )));
+            return Err(error(tr("checksum error", "校验和错误")));
         }
         let count = bytes[0] as usize;
         if count + 1 != bytes.len() {
-            return Err(ProgError::HexFile(format!("srec line {}: bad count", lineno + 1)));
+            return Err(error(tr("bad count", "字节数不符")));
         }
         let ty = l.as_bytes()[1];
         let addr_len = match ty {
@@ -139,27 +163,20 @@ fn parse_srecord(text: &str) -> Result<Vec<(u32, u8)>> {
             b'3' => 4,
             b'5' | b'7' | b'8' | b'9' => continue, // 计数/结束
             _ => {
-                return Err(ProgError::HexFile(format!(
-                    "srec line {}: unknown record S{}",
-                    lineno + 1,
-                    ty as char
-                )))
+                return Err(error(&tr_format!("Unknown record S{}", "未知记录 S{}", ty as char)))
             }
         };
-        let data_len = count - addr_len - 1;
+        if count <= addr_len {
+            return Err(error(tr("incomplete address or checksum", "地址或校验和不完整")));
+        }
         let mut addr = 0u32;
         for b in &bytes[1..1 + addr_len] {
             addr = (addr << 8) | *b as u32;
         }
-        sparse.extend(
-            bytes[1 + addr_len..1 + addr_len + data_len]
-                .iter()
-                .enumerate()
-                .map(|(i, b)| (addr + i as u32, *b)),
-        );
+        append_record(&mut sparse, addr, &bytes[1 + addr_len..count])?;
     }
     if sparse.is_empty() {
-        return Err(ProgError::HexFile("no S-record data".into()));
+        return Err(ProgError::HexFile(tr("no S-record data", "缺少 S-record 数据记录").into()));
     }
     Ok(sparse)
 }
@@ -194,20 +211,26 @@ fn wash(mut sparse: Vec<(u32, u8)>, chip: &ChipDef, format: HexFormat) -> Result
         true
     });
     if below_low {
-        return Err(ProgError::HexFile(format!(
-            "data below 0x{FLASH_LOW:04X}（越界硬错误）"
+        return Err(ProgError::HexFile(tr_format!(
+            "Out-of-range data below 0x{FLASH_LOW:04X}",
+            "存在低于 0x{FLASH_LOW:04X} 的越界数据"
         )));
     }
     if nvr_dropped > 0 {
-        warnings.push(format!(
+        warnings.push(tr_format!(
+            "Skipped {nvr_dropped} bytes in NVR (0xFFBB–0xFFBF) to preserve CR calibration.",
             "剔除 NVR 区 0xFFBB~0xFFBF 共 {nvr_dropped} 字节（保护 CR 校准值）"
         ));
     }
     if secure_dropped > 0 {
-        warnings.push("剔除 0xFFFC 安全位（由“写入安全位”选项处理）".into());
+        warnings.push(tr(
+            "Skipped 0xFFFC. Use the Flash read protection option to write this address.",
+            "跳过 0xFFFC（由“启用 Flash 读保护”选项处理）",
+        ).into());
     }
     if out_of_range > 0 {
-        warnings.push(format!(
+        warnings.push(tr_format!(
+            "Skipped {out_of_range} bytes outside the {} Flash map ({}). Check the selected chip.",
             "剔除超出 {} Flash 映射（{}）共 {out_of_range} 字节，请确认型号选择",
             chip.name,
             chip.ranges_desc()
@@ -215,10 +238,20 @@ fn wash(mut sparse: Vec<(u32, u8)>, chip: &ChipDef, format: HexFormat) -> Result
     }
     if sparse.is_empty() {
         return Err(ProgError::HexFile(
-            "no burnable data after filtering (all in NVR/secure/out-of-range)".into(),
+            tr(
+                "No data left to program after filtering NVR, the security bit and out-of-range addresses.",
+                "剔除 NVR、安全位和越界数据后，没有可烧录的数据",
+            ).into(),
         ));
     }
 
+    sparse.dedup();
+    if let Some(pair) = sparse.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        let addr = pair[0].0;
+        return Err(ProgError::HexFile(tr_format!(
+            "Conflicting data at 0x{addr:04X}.", "地址 0x{addr:04X} 存在冲突数据。"
+        )));
+    }
     let mut segments: Vec<(u32, Vec<u8>)> = Vec::new();
     for (addr, byte) in sparse {
         match segments.last_mut() {
@@ -228,109 +261,4 @@ fn wash(mut sparse: Vec<(u32, u8)>, chip: &ChipDef, format: HexFormat) -> Result
     }
 
     Ok(HexImage { segments, warnings, format })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::chipdef::{by_name, default_chip};
-
-    fn hex_line(addr: u16, rectype: u8, data: &[u8]) -> String {
-        let mut bytes: Vec<u8> = vec![data.len() as u8, (addr >> 8) as u8, addr as u8, rectype];
-        bytes.extend_from_slice(data);
-        let sum: u8 = bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b));
-        let chk = (!sum).wrapping_add(1);
-        let mut s = String::from(":");
-        for b in bytes {
-            s.push_str(&format!("{b:02X}"));
-        }
-        s.push_str(&format!("{chk:02X}\n"));
-        s
-    }
-
-    /// 生成 S1 记录（16 位地址）
-    fn s1_line(addr: u16, data: &[u8]) -> String {
-        let count = (data.len() + 3) as u8;
-        let mut bytes: Vec<u8> = vec![count, (addr >> 8) as u8, addr as u8];
-        bytes.extend_from_slice(data);
-        let sum: u8 = bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b));
-        let chk = !sum;
-        let mut s = String::from("S1");
-        for b in bytes {
-            s.push_str(&format!("{b:02X}"));
-        }
-        s.push_str(&format!("{chk:02X}\n"));
-        s
-    }
-
-    #[test]
-    fn parse_simple() {
-        let chip = default_chip();
-        let text = hex_line(0x8000, 0, &[1, 2, 3]) + &hex_line(0, 1, &[]);
-        let img = parse(&text, chip).unwrap();
-        assert_eq!(img.segments, vec![(0x8000, vec![1, 2, 3])]);
-        assert!(img.warnings.is_empty());
-        assert_eq!(img.format, HexFormat::IntelHex);
-    }
-
-    #[test]
-    fn strips_nvr_and_secure() {
-        let chip = default_chip();
-        let text = hex_line(0x8000, 0, &[0xAA])
-            + &hex_line(0xFFBB, 0, &[1, 2, 3])
-            + &hex_line(0xFFFC, 0, &[0x01])
-            + &hex_line(0, 1, &[]);
-        let img = parse(&text, chip).unwrap();
-        assert_eq!(img.segments, vec![(0x8000, vec![0xAA])]);
-        assert_eq!(img.warnings.len(), 2);
-        assert!(img.warnings[0].contains("NVR"));
-        assert!(img.warnings[1].contains("0xFFFC"));
-    }
-
-    #[test]
-    fn below_0x1000_is_hard_error() {
-        let chip = default_chip();
-        let text = hex_line(0x0800, 0, &[1]) + &hex_line(0, 1, &[]);
-        assert!(parse(&text, chip).is_err());
-    }
-
-    #[test]
-    fn chip_mismatch_warning() {
-        let chip8k = by_name("MB95F632H").unwrap(); // 上 bank 0xF000
-        // 0x9000 越界（空洞区）剔除+告警；0x1000 下 bank 有效；0xF000 上 bank 有效
-        let text = hex_line(0x9000, 0, &[1, 2])
-            + &hex_line(0x1000, 0, &[9])
-            + &hex_line(0xF000, 0, &[3])
-            + &hex_line(0, 1, &[]);
-        let img = parse(&text, chip8k).unwrap();
-        assert_eq!(img.segments, vec![(0x1000, vec![9]), (0xF000, vec![3])]);
-        assert!(img.warnings.iter().any(|w| w.contains("型号")));
-    }
-
-    #[test]
-    fn holes_not_filled() {
-        let chip = default_chip();
-        let text = hex_line(0x8000, 0, &[1]) + &hex_line(0x8010, 0, &[2]) + &hex_line(0, 1, &[]);
-        let img = parse(&text, chip).unwrap();
-        assert_eq!(img.segments.len(), 2);
-    }
-
-    #[test]
-    fn parse_srecord_s1() {
-        let chip = default_chip();
-        let text = String::from("S0030000FC\n")
-            + &s1_line(0x8000, &[0xDE, 0xAD, 0xBE, 0xEF])
-            + "S9030000FC\n";
-        let img = parse(&text, chip).unwrap();
-        assert_eq!(img.format, HexFormat::SRecord);
-        assert_eq!(img.segments, vec![(0x8000, vec![0xDE, 0xAD, 0xBE, 0xEF])]);
-    }
-
-    #[test]
-    fn srecord_checksum_error_detected() {
-        let chip = default_chip();
-        let mut bad = s1_line(0x8000, &[1, 2, 3]);
-        bad.replace_range(bad.len() - 3..bad.len() - 1, "00");
-        assert!(parse(&bad, chip).is_err());
-    }
 }

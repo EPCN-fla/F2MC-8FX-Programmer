@@ -49,6 +49,8 @@ int      wire_send(const uint8_t *data, uint16_t len, uint32_t gap_us);
  * @return >0=字节数；<0=WIRE_E_* 错误码
  */
 int      wire_recv(uint8_t *buf, uint16_t len, uint32_t timeout_ms);
+/** 擦除末帧专用：等待期间不接受 ABORT，sample 只可做无阻塞采样。 */
+int      wire_recv_erase(uint8_t *ack, uint32_t timeout_ms, void (*sample)(void));
 /** @brief 发送 UART Break（拉低 ≥2 帧时长，通信恢复，固件使用说明 §2.8） */
 void     wire_send_break(void);
 /** @brief EXTI 累计触发次数（排障用） */

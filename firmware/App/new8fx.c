@@ -14,6 +14,7 @@
 #include "new8fx.h"
 #include "wire.h"
 #include "pgmseq.h"
+#include "pwr.h"
 #include "vendor.h"
 #include "cmd.h"
 #include "rtt_log.h"
@@ -49,7 +50,7 @@
 /** @} */
 
 #define HANDSHAKE_MAX_TRY   200U    /**< Spec 7.1 给 5000；实测典型 2 次，200 次≈5s
-                                     * 足够，失败路径 ENTER_PGM 全程 ~6.5s < 上位机 10s 超时 */
+                                     * 单轮失败后重新断电进入，最多三轮 */
 #define L2_RETRY_MAX        3U      /**< 固件使用说明 §2.8 */
 
 /* ------------------------------------------------------------------ */
@@ -159,6 +160,7 @@ static uint8_t cmd_frame(const uint8_t *f4, uint32_t gap_us, uint32_t ack_to_ms)
     uint8_t ack = 0U;
     int rc;
 
+    if (cmd_abort_pending()) return L1_ST_ABORTED;
     (void)wire_send(f4, 4U, gap_us);
     rc = wire_recv(&ack, 1U, ack_to_ms);
     if (rc < 0)
@@ -186,8 +188,10 @@ static uint8_t with_retry(l2_op_t op, void *arg, const char *name)
     for (attempt = 0U; attempt < L2_RETRY_MAX; attempt++)
     {
         st = op(arg);
-        if ((st == L1_ST_OK) || (st == L1_ST_SECURITY_LOCKED))
+        if (st == L1_ST_OK || st == L1_ST_SECURITY_LOCKED || st == L1_ST_ABORTED ||
+            st == L1_ST_PWR_FAULT || st == L1_ST_PWR_CONFIRM)
             return st;
+        if (attempt + 1U == L2_RETRY_MAX) break;
         LOGW("%s: st=%02x, break+retry %u/%u\n", name, st,
              (unsigned)(attempt + 1U), (unsigned)L2_RETRY_MAX);
         wire_send_break();
@@ -215,12 +219,13 @@ static uint8_t handshake(void)
             return L1_ST_ABORTED;
         b = 0x55U;
         (void)wire_send(&b, 1U, GAP_NONE_US);
-        rt_thread_mdelay(3);                    /* 0x55→0xAA 间隔 ≥3 ms */
+        rt_thread_mdelay(4);                    /* 1ms tick 可能少一拍，保证 ≥3ms */
         b = 0xAAU;
         (void)wire_send(&b, 1U, GAP_NONE_US);
         /* 立即 arm 接收；目标 ACK（≥6.6 ms 后）由 recv 超时覆盖。
          * 窗口 20ms：Spec T2 仅保证 ≥6.6ms，10ms 恰好卡边导致首试必超时。 */
         rc = wire_recv(&ack, 1U, ACK_TO_HANDSHAKE_MS);
+        if (rc == WIRE_E_ABORT) return L1_ST_ABORTED;
         if ((rc > 0) && (ack == L2_ACK_HANDSHAKE))
         {
             if (try_cnt > 0U)
@@ -259,7 +264,8 @@ static uint8_t clock_mod(void)
     if (st != L1_ST_OK)
     {
         LOGW("clock_mod f1: st=%02x\n", st);
-        return st;
+        /* §7.3 只有第二帧 0xFD 表示锁定，不能因异常首帧触发自动解锁。 */
+        return st == L1_ST_SECURITY_LOCKED ? L1_ST_ACK_ERROR : st;
     }
     st = cmd_frame(f2, GAP_CLOCKMOD_US, ACK_TO_CLOCKMOD_MS);   /* 0xFD → 安全锁 */
     if (st == L1_ST_OK)
@@ -280,31 +286,36 @@ static uint8_t op_erase_preinit_hdr(void *arg)
     static const uint8_t f2[4] = {0x05, 0x00, 0x60, 0x65};
     uint8_t st;
 
-    RT_UNUSED(arg);
+    pwr_write_t *op = arg;
+    st = pwr_check_write(op);
+    if (st != L1_ST_OK) return st;
+    op->started = RT_TRUE;
     st = cmd_frame(f1, GAP_ERASE_US, ACK_TO_NORMAL_MS);
     if (st != L1_ST_OK) return st;
+    rt_thread_mdelay(2); /* ACK 采到停止位中点，下一帧前再留 ≥1ms */
     return cmd_frame(f2, GAP_ERASE_US, ACK_TO_NORMAL_MS);
 }
 
-/**
- * @brief 擦除末帧（06 Addr Sum）：目标收到后开始物理擦除，ACK 要等很久
- * @warning 不可套用"超时→break→重发"：超时多半只是还没擦完，重发会撞上忙
- * 中的目标（实测：attempt1 启动了擦除，attempt2/3 的 f1 全部无响应）。
- * 故 f3 独立单发，超时后直接报错，由上位机决定重试。
- */
-static uint8_t erase_fire(uint16_t addr)
+/* 物理擦除只能触发一次。发出后等 ACK 或 60s 超时才交还控制权，不能
+ * 因取消立即断电或发 BREAK。异常时同时保留线活动和电压的诊断信息。 */
+static uint8_t erase_fire(const uint8_t *frame, uint16_t len, uint32_t gap_us, pwr_write_t *op)
 {
-    uint8_t f3[4] = {0x06, (uint8_t)(addr >> 8), (uint8_t)addr, 0U};
-    rt_tick_t t0;
-    uint8_t st;
-
-    f3[3] = (uint8_t)(f3[0] + f3[1] + f3[2]);
-    LOGI("erasing (addr=%04x)...\n", (unsigned)addr);
-    t0 = rt_tick_get();
-    st = cmd_frame(f3, GAP_ERASE_US, ACK_TO_ERASE_MS);
-    LOGI("erase f3 done: st=%02x, %lu ms\n", st,
-         (unsigned long)rt_tick_get() - (unsigned long)t0);
-    return st;
+    uint8_t ack = 0U;
+    uint8_t st = pwr_monitor_start(op);
+    if (st != L1_ST_OK) return st;
+    op->started = RT_TRUE;
+    rt_tick_t t0 = rt_tick_get();
+    uint32_t hits = wire_exti_hit_count();
+    (void)wire_send(frame, len, gap_us);
+    int rc = wire_recv_erase(&ack, ACK_TO_ERASE_MS, pwr_monitor_sample);
+    st = pwr_monitor_stop(op);
+    LOGI("erase rc=%d ack=%02x edges=%lu ticks=%lu\n", rc, ack,
+         (unsigned long)(wire_exti_hit_count() - hits), (unsigned long)(rt_tick_get() - t0));
+    if (st != L1_ST_OK) return st;
+    if (rc < 0) return wire_rc_to_l1(rc);
+    if (ack == L2_ACK_SECURITY) return L1_ST_SECURITY_LOCKED;
+    if (ack != L2_ACK_OK) return L1_ST_ACK_ERROR;
+    return cmd_abort_pending() ? L1_ST_ABORTED : L1_ST_OK;
 }
 
 /**
@@ -362,34 +373,22 @@ static uint8_t op_flash_init(void *arg)
     return L1_ST_OK;
 }
 
-/** @brief 读写模式内擦除（固件使用说明 §2.4，500K，5 字节帧 'AddrH AddrL 00 00 AA'） */
-static uint8_t op_erase_post(void *arg)
-{
-    uint16_t addr = *(const uint16_t *)arg;
-    uint8_t f[5] = {(uint8_t)(addr >> 8), (uint8_t)addr, 0x00, 0x00, 0xAA};
-    uint8_t ack = 0U;
-    int rc;
-
-    (void)wire_send(f, 5U, GAP_RW_US);
-    rc = wire_recv(&ack, 1U, ACK_TO_ERASE_MS);
-    if (rc < 0)
-        return wire_rc_to_l1(rc);
-    if (ack == L2_ACK_OK)       return L1_ST_OK;
-    if (ack == L2_ACK_SECURITY) return L1_ST_SECURITY_LOCKED;
-    LOGE("erase_post ack=%02x\n", ack);
-    return L1_ST_ACK_ERROR;
-}
-
 /** @brief CR 校准写（固件使用说明 §2.7，'AddrH AddrL 00 Data 55'；⚠ 真机 DA 不实现） */
-static uint8_t op_cr_trim(void *arg)
+uint8_t new8fx_cr_trim_write(uint16_t addr, uint8_t data, pwr_write_t *op)
 {
-    const uint8_t *p = (const uint8_t *)arg;   /* [addrH, addrL, data] */
-    uint8_t f[5] = {p[0], p[1], 0x00, p[2], 0x55};
+    uint8_t f[5] = {(uint8_t)(addr >> 8), (uint8_t)addr, 0x00, data, 0x55};
     uint8_t ack = 0U;
     int rc;
 
+    /* 写帧一旦发出，不因 ACK 丢失或压降重发。 */
+    uint8_t st = pwr_check_write(op);
+    if (st != L1_ST_OK) return st;
+    if (cmd_abort_pending()) return L1_ST_ABORTED;
+    op->started = RT_TRUE;
     (void)wire_send(f, 5U, GAP_RW_US);
     rc = wire_recv(&ack, 1U, ACK_TO_NORMAL_MS);
+    st = pwr_check_write(op);
+    if (st != L1_ST_OK) return st;
     if (rc < 0)
         return wire_rc_to_l1(rc);
     if (ack == L2_ACK_OK)       return L1_ST_OK;
@@ -423,30 +422,24 @@ uint8_t new8fx_enter_pgm(void)
             return st;                /* 放电超时/电源故障/ABORT：不重试 */
 
         st = handshake();
-        if (st == L1_ST_ABORTED)
-            return st;
         if (st == L1_ST_OK)
-            break;                    /* 握手成功 */
-        LOGW("enter_pgm: handshake failed, cycle retry %u/%u\n",
+            st = clock_mod();
+        if (st == L1_ST_OK || st == L1_ST_SECURITY_LOCKED || st == L1_ST_ABORTED)
+            return st;
+        LOGW("enter_pgm: sync failed st=%02x attempt=%u/%u\n", st,
              (unsigned)(attempt + 1U), (unsigned)ENTER_RETRY_MAX);
     }
-    if (st != L1_ST_OK)
-        return st;
-
-    /* 0xFD（安全锁）由 clock_mod 帧2返回，透传给上位机；
-     * 握手已成功，上位机可继续整片擦除解锁（固件使用说明 §2.9） */
-    st = clock_mod();
-    if (st == L1_ST_OK)
-        LOGI("enter_pgm ok\n");
     return st;
 }
 
-uint8_t new8fx_erase_preinit(uint16_t addr)
+uint8_t new8fx_erase_preinit(uint16_t addr, pwr_write_t *op)
 {
-    uint8_t st = with_retry(op_erase_preinit_hdr, RT_NULL, "erase_preinit hdr");
-    if (st != L1_ST_OK)
-        return st;
-    return erase_fire(addr);
+    uint8_t f3[4] = {0x06, (uint8_t)(addr >> 8), (uint8_t)addr, 0U};
+    uint8_t st = with_retry(op_erase_preinit_hdr, op, "erase_preinit hdr");
+    if (st != L1_ST_OK) return st;
+    rt_thread_mdelay(2);
+    f3[3] = (uint8_t)(f3[0] + f3[1] + f3[2]);
+    return erase_fire(f3, sizeof(f3), GAP_ERASE_US, op);
 }
 
 uint8_t new8fx_flash_init(void)
@@ -455,24 +448,28 @@ uint8_t new8fx_flash_init(void)
     return with_retry(op_flash_init, RT_NULL, "flash_init");
 }
 
-uint8_t new8fx_erase_post(uint16_t addr)
+uint8_t new8fx_erase_post(uint16_t addr, pwr_write_t *op)
 {
-    /* 与 erase_fire 同理：擦除 ACK 要等很久，超时≠失败，禁用 break+retry */
-    return op_erase_post(&addr);
+    uint8_t f[5] = {(uint8_t)(addr >> 8), (uint8_t)addr, 0x00, 0x00, 0xAA};
+    return erase_fire(f, sizeof(f), GAP_RW_US, op);
 }
 
-uint8_t new8fx_write_mem(uint16_t addr, const uint8_t *data, uint16_t len)
+uint8_t new8fx_write_mem(uint16_t addr, const uint8_t *data, uint16_t len, pwr_write_t *op)
 {
     uint8_t hdr[5] = {(uint8_t)(addr >> 8), (uint8_t)addr,
                       (uint8_t)(len >> 8), (uint8_t)len, 0xFF};
 
+    uint8_t st = pwr_check_write(op);
+    if (st != L1_ST_OK) return st;
+    if (cmd_abort_pending()) return L1_ST_ABORTED;
+    op->started = RT_TRUE;
     (void)wire_send(hdr, 5U, GAP_RW_US);
     if (len > 0U)
         (void)wire_send(data, len, GAP_RW_US);
     /* Spec 7.8 说写完等 ~1 ms，但真机实测：闪存编程（charge pump）后 DA
      * 会忙相当长一段时间，立刻发读命令会超时/读到错位垃圾。保守等 10ms。 */
     rt_thread_mdelay(10);
-    return L1_ST_OK;
+    return pwr_check_write(op);
 }
 
 uint8_t new8fx_read_mem(uint16_t addr, uint8_t *buf, uint16_t len)
@@ -500,12 +497,6 @@ uint8_t new8fx_read_mem(uint16_t addr, uint8_t *buf, uint16_t len)
         }
     }
     return wire_rc_to_l1(rc);
-}
-
-uint8_t new8fx_cr_trim_write(uint16_t addr, uint8_t data)
-{
-    uint8_t arg[3] = {(uint8_t)(addr >> 8), (uint8_t)addr, data};
-    return with_retry(op_cr_trim, arg, "cr_trim");
 }
 
 uint8_t new8fx_quit(void)

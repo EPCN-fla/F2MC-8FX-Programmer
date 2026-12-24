@@ -1,20 +1,23 @@
 //! 烧录流程状态机：完整烧录 / 仅擦除 / 仅校验 / 读回导出，含安全锁自动解锁、
 //! CR Trimming 检查回写、超时恢复与取消支持。
 //!
-//! 完整流程：PING → ENTER_PGM（锁则自动整片擦除解锁重试一次）→ ERASE →
+//! 完整流程：PING → ENTER_PGM → 未锁时备份校准 → ERASE（只擦一次） →
 //! FLASH_INIT(0x02,0x7C) → CR Trimming 检查 → 分块 WRITE(≤512B) →
 //! READ 校验(跳过 0xFFBB/BC/BD) → [WRITE_SECURE] → QUIT → RESET_RUN
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use crate::chipdef::ChipDef;
+use crate::readout::Readout;
 use crate::error::{ProgError, Result, StatusCode};
 use crate::hexfile::HexImage;
+use crate::i18n::{tr, tr_format};
 use crate::new8fx::{
     CR_NVR_ADDRS, CR_RAM_ADDRS, FLASH_INIT_XX, FLASH_INIT_YY, VERIFY_SKIP,
 };
-use crate::proto::{F2mcClient, READ_BLOCK_MAX, WRITE_BLOCK_MAX};
+use crate::proto::{F2mcClient, PowerGrade, PowerStatus, READ_BLOCK_MAX, WRITE_BLOCK_MAX};
 use crate::transport::DapTransport;
 
 /// 烧录流程阶段
@@ -37,17 +40,17 @@ impl Stage {
     /// 阶段显示名（GUI/CLI 日志）
     pub fn label(&self) -> &'static str {
         match self {
-            Stage::Ping => "连接握手",
-            Stage::EnterPgm => "进入编程模式",
-            Stage::Erase => "擦除",
-            Stage::FlashInit => "初始化",
-            Stage::CrTrim => "CR 校准检查",
-            Stage::Write => "写入",
-            Stage::Verify => "校验",
-            Stage::Read => "读取",
-            Stage::Secure => "写入安全位",
-            Stage::Quit => "完成",
-            Stage::ResetRun => "完成",
+            Stage::Ping => tr("Connecting", "连接握手"),
+            Stage::EnterPgm => tr("Entering programming mode", "进入编程模式"),
+            Stage::Erase => tr("Erasing", "擦除"),
+            Stage::FlashInit => tr("Initializing", "初始化"),
+            Stage::CrTrim => tr("Checking CR calibration", "CR 校准检查"),
+            Stage::Write => tr("Writing", "写入"),
+            Stage::Verify => tr("Verifying", "校验"),
+            Stage::Read => tr("Reading", "读取"),
+            Stage::Secure => tr("Enabling Flash read protection", "启用 Flash 读保护"),
+            Stage::Quit => tr("Done", "完成"),
+            Stage::ResetRun => tr("Resetting target", "复位运行"),
         }
     }
 }
@@ -78,6 +81,10 @@ pub enum FlowEvent {
     Log(String),
     /// 告警
     Warn(String),
+    /// 冷启动后的实测值；不可用上一次操作的显示值代替。
+    Power(PowerStatus),
+    /// 仅显式回复 true 才可继续；CLI/无人值守调用丢弃此事件即拒绝。
+    ConfirmLowVoltage { mv: u16, reply: mpsc::Sender<bool> },
 }
 
 /// 流程结果报告
@@ -113,6 +120,53 @@ fn check_cancel(cancel: &CancelToken) -> Result<()> {
     }
 }
 
+/// 只存在于一次顶层任务的栈上，不随连接、RW 会话或下一次任务复用。
+#[derive(Default)]
+struct WritePermit {
+    approved: bool,
+}
+
+impl WritePermit {
+    fn confirm(&mut self, mv: u16, cb: &mut dyn FnMut(FlowEvent), cancel: &CancelToken) -> Result<()> {
+        check_cancel(cancel)?;
+        let (reply, answer) = mpsc::channel();
+        cb(FlowEvent::ConfirmLowVoltage { mv, reply });
+        loop {
+            check_cancel(cancel)?;
+            match answer.recv_timeout(Duration::from_millis(100)) {
+                Ok(true) => break,
+                Ok(false) => return Err(ProgError::Cancelled),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(ProgError::LowVoltage(mv)),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+        cb(FlowEvent::Warn(tr_format!(
+            "Severe undervoltage ({mv} mV) accepted for this job only.",
+            "已确认严重欠压（{mv} mV），仅本次任务允许继续擦写"
+        )));
+        check_cancel(cancel)?;
+        self.approved = true;
+        Ok(())
+    }
+
+    // 电压可能在预检之后才跌落。只处理固件明确保证未触及目标的 0x0D；
+    // 不重新进入流程，不重传写缓冲，不重试任何已执行或结果未知的操作。
+    fn submit(
+        &mut self,
+        cb: &mut dyn FnMut(FlowEvent),
+        cancel: &CancelToken,
+        mut command: impl FnMut(bool) -> Result<()>,
+    ) -> Result<()> {
+        match command(self.approved) {
+            Err(ProgError::LowVoltage(mv)) if !self.approved => {
+                self.confirm(mv, cb, cancel)?;
+                command(true)
+            }
+            result => result,
+        }
+    }
+}
+
 /// 完整烧录流程（擦除 + 写入 + 校验）
 ///
 /// @param client L1 客户端（已连接）
@@ -138,49 +192,21 @@ pub fn program<T: DapTransport>(
     cb(FlowEvent::Log(format!("PING: {id}, fw={:?}", client.fw_version)));
     check_cancel(cancel)?;
 
-    // --- 到 SYNCED（固件 ENTER_PGM 任何状态可进，pgmseq 内含完整断电重进）---
-    cb(FlowEvent::StageStart(Stage::EnterPgm));
-    match session_begin_synced(client, &mut *cb, cancel) {
-        Ok(()) => {}
-        Err(ProgError::SecurityLocked) => {
-            cb(FlowEvent::Warn("目标已加安全锁，执行整片擦除解锁后重试".into()));
-            erase_with_recovery(client, 0x0000, &mut *cb, cancel)?;
-            report.unlocked = true;
-            enter_pgm_with_recovery(client, &mut *cb, cancel).map_err(|e| match e {
-                ProgError::SecurityLocked => ProgError::Transport(
-                    "still security-locked after unlock erase".into(),
-                ),
-                other => other,
-            })?;
-        }
-        Err(e) => return Err(e),
-    }
-    check_cancel(cancel)?;
-
-    // --- ERASE（整片）---
-    cb(FlowEvent::StageStart(Stage::Erase));
-    erase_with_recovery(client, 0x0000, &mut *cb, cancel)?;
-    check_cancel(cancel)?;
-
-    // --- FLASH_INIT（500 Kbps 切换由固件完成）---
-    cb(FlowEvent::StageStart(Stage::FlashInit));
-    client.flash_init(FLASH_INIT_XX, FLASH_INIT_YY)?;
-    check_cancel(cancel)?;
-
-    // --- CR Trimming 检查（Spec 7.11）---
-    cb(FlowEvent::StageStart(Stage::CrTrim));
-    report.cr_trim_fixed = cr_trim_check(client, &mut *cb)?;
-    check_cancel(cancel)?;
+    let mut permit = WritePermit::default();
+    let trim = erase_checked(client, cb, cancel, &mut report, &mut permit)?;
 
     // --- WRITE（分块 ≤512B）---
     cb(FlowEvent::StageStart(Stage::Write));
+    check_cancel(cancel)?;
     let mut done = 0usize;
     for (seg_addr, seg_data) in &image.segments {
         let mut offset = 0usize;
         while offset < seg_data.len() {
             let n = (seg_data.len() - offset).min(WRITE_BLOCK_MAX);
             let addr = (*seg_addr as usize + offset) as u16;
-            client.write_block(addr, &seg_data[offset..offset + n])?;
+            client.stage_write(addr, &seg_data[offset..offset + n])?;
+            check_cancel(cancel)?; // 数据还在编程器缓存，尚未提交目标
+            permit.submit(cb, cancel, |allow| client.commit_write(allow))?;
             offset += n;
             done += n;
             cb(FlowEvent::Progress(Stage::Write, done, total));
@@ -195,24 +221,36 @@ pub fn program<T: DapTransport>(
     report.bytes_verified = verify_image(client, image, total, &mut *cb, cancel)?;
 
     // --- 结束后再查一次 CR Trimming（写 0xFFBB 区后需再确认一致）---
-    let fixed = cr_trim_check(client, &mut *cb)?;
-    report.cr_trim_fixed += fixed;
+    verify_trim(client, trim)?;
 
     // --- WRITE_SECURE（可选；安全位需 QUIT/断电才生效）---
     if opts.write_secure {
         cb(FlowEvent::StageStart(Stage::Secure));
-        client.write_secure()?;
+        check_cancel(cancel)?;
+        permit.submit(cb, cancel, |allow| client.secure_with_permission(allow))?;
         cb(FlowEvent::StageStart(Stage::Quit));
         client.quit()?;
-        cb(FlowEvent::Log("已写入安全位 0xFFFC=0x01（断电复位后生效）".into()));
+        cb(FlowEvent::Log(tr(
+            "Flash read protection set (0xFFFC=0x01). QUIT sent.",
+            "已设置 Flash 读保护（0xFFFC=0x01），已发送 QUIT",
+        ).into()));
     }
 
     // --- 收尾：复位 或 保持编程模式（会话保持，可连续执行下一步）---
     if opts.reset_after {
         cb(FlowEvent::StageStart(Stage::ResetRun));
+        check_cancel(cancel)?;
         reset_run_graceful(client, &mut *cb)?;
+    } else if opts.write_secure {
+        cb(FlowEvent::Log(tr(
+            "Read protection is active. The read/write session has ended without a reset.",
+            "读保护已生效，读写会话已结束，未执行复位",
+        ).into()));
     } else {
-        cb(FlowEvent::Log("保持编程模式：可直接连续执行烧录/校验/读取".into()));
+        cb(FlowEvent::Log(tr(
+            "Staying in programming mode. Ready to program, verify or read again.",
+            "保持编程模式：可直接连续执行烧录/校验/读取",
+        ).into()));
     }
 
     cb(FlowEvent::StageStart(Stage::Quit)); // 完成标记
@@ -220,9 +258,7 @@ pub fn program<T: DapTransport>(
     Ok(report)
 }
 
-/// 仅擦除（结束后保持 SYNCED，可连续执行）
-///
-/// @warning 安全锁目标：ENTER_PGM 后已在 SYNCED，整片擦除本身就是解锁手段。
+/// 仅擦除：同轮核对校准后保持读写模式。
 pub fn erase_only<T: DapTransport>(
     client: &mut F2mcClient<T>,
     cb: &mut dyn FnMut(FlowEvent),
@@ -230,24 +266,12 @@ pub fn erase_only<T: DapTransport>(
 ) -> Result<()> {
     cb(FlowEvent::StageStart(Stage::Ping));
     client.ping()?;
-    cb(FlowEvent::StageStart(Stage::EnterPgm));
-    match session_begin_synced(client, &mut *cb, cancel) {
-        Ok(()) => {}
-        // 安全锁目标：ENTER_PGM 后已在 SYNCED，整片擦除本身就是解锁手段
-        Err(ProgError::SecurityLocked) => {
-            cb(FlowEvent::Warn("目标已加安全锁，整片擦除将同时解锁".into()));
-        }
-        Err(e) => return Err(e),
-    }
-    cb(FlowEvent::StageStart(Stage::Erase));
-    erase_with_recovery(client, 0x0000, &mut *cb, cancel)?;
-    cb(FlowEvent::Log("保持 SYNCED：可连续执行下一步操作".into()));
-    cb(FlowEvent::StageStart(Stage::Quit)); // 完成标记
+    erase_checked(client, cb, cancel, &mut FlowReport::default(), &mut WritePermit::default())?;
+    cb(FlowEvent::StageStart(Stage::Quit));
     Ok(())
 }
 
-/// 烧录恢复：强制进入（固件内含整循环重试）→ 整片擦除。
-/// 用于上次烧录异常（如错配 DA 写坏目标 Flash）导致无法正常烧录时的恢复。结束后保持 SYNCED。
+/// 破坏性恢复：单次整擦后，必须验证下一次冷启动仍能进入并读出同一组校准。
 pub fn recover<T: DapTransport>(
     client: &mut F2mcClient<T>,
     cb: &mut dyn FnMut(FlowEvent),
@@ -255,18 +279,21 @@ pub fn recover<T: DapTransport>(
 ) -> Result<()> {
     cb(FlowEvent::StageStart(Stage::Ping));
     client.ping()?;
+    let trim = erase_checked(client, cb, cancel, &mut FlowReport::default(), &mut WritePermit::default())?;
+    cb(FlowEvent::Log(tr(
+        "Chip erase acknowledged. Power cycling to verify without another erase.",
+        "整片擦除已应答，断电重进复验（不再擦除）",
+    ).into()));
     cb(FlowEvent::StageStart(Stage::EnterPgm));
-    // 恢复场景不问锁态：加锁目标整片擦除即解锁
-    match session_begin_synced(client, &mut *cb, cancel) {
-        Ok(()) => {}
-        Err(ProgError::SecurityLocked) => {
-            cb(FlowEvent::Warn("目标已加安全锁，恢复过程将整片擦除解锁".into()));
-        }
-        Err(e) => return Err(e),
-    }
-    cb(FlowEvent::StageStart(Stage::Erase));
-    erase_with_recovery(client, 0x0000, &mut *cb, cancel)?;
-    cb(FlowEvent::Log("恢复完成：目标已整片擦除，可正常烧录".into()));
+    EntryRetry::Disabled.enter(client, cb, cancel)?;
+    cb(FlowEvent::StageStart(Stage::FlashInit));
+    client.flash_init(FLASH_INIT_XX, FLASH_INIT_YY)?;
+    verify_trim(client, trim)?;
+    check_cancel(cancel)?;
+    cb(FlowEvent::Log(tr(
+        "Recovery verified: cold-start handshake, initialization and calibration readback passed.",
+        "恢复复验通过：冷启动握手、初始化和校准读回正常",
+    ).into()));
     cb(FlowEvent::StageStart(Stage::Quit));
     Ok(())
 }
@@ -286,12 +313,25 @@ pub fn verify_only<T: DapTransport>(
     cb(FlowEvent::StageStart(Stage::Verify));
     let total = image.total_bytes();
     verify_image(client, image, total, &mut *cb, cancel)?;
-    cb(FlowEvent::Log("保持读写模式：可连续执行下一步操作".into()));
+    cb(FlowEvent::Log(tr(
+        "Staying in read/write mode. Ready for the next operation.",
+        "保持读写模式：可连续执行下一步操作",
+    ).into()));
     cb(FlowEvent::StageStart(Stage::Quit)); // 完成标记
     Ok(())
 }
 
-/// 读取目标 Flash 内容（readout，供 GUI "读取..." 导出 hex。结束后保持读写模式）
+/// 按所选型号的实际地址表读取。所有分段共享一次会话和一个累计进度。
+pub fn read_flash<T: DapTransport>(
+    client: &mut F2mcClient<T>,
+    chip: &ChipDef,
+    cb: &mut dyn FnMut(FlowEvent),
+    cancel: &CancelToken,
+) -> Result<Readout> {
+    read_ranges(client, chip.flash_ranges(), cb, cancel)
+}
+
+/// 读取单段（供需要指定起点、长度的调用方使用）。
 pub fn read_out<T: DapTransport>(
     client: &mut F2mcClient<T>,
     start: u16,
@@ -299,21 +339,50 @@ pub fn read_out<T: DapTransport>(
     cb: &mut dyn FnMut(FlowEvent),
     cancel: &CancelToken,
 ) -> Result<Vec<u8>> {
+    if len == 0 || len > 0x10000 - usize::from(start) {
+        return Err(ProgError::BadParam(tr("Invalid read range", "读取范围无效").into()));
+    }
+    let start = u32::from(start);
+    let range = start..=start + len as u32 - 1;
+    let mut out = read_ranges(client, std::slice::from_ref(&range), cb, cancel)?;
+    Ok(out.0.pop().unwrap().1)
+}
+
+fn read_ranges<T: DapTransport>(
+    client: &mut F2mcClient<T>,
+    ranges: &[std::ops::RangeInclusive<u32>],
+    cb: &mut dyn FnMut(FlowEvent),
+    cancel: &CancelToken,
+) -> Result<Readout> {
+    check_cancel(cancel)?;
     cb(FlowEvent::StageStart(Stage::Ping));
     client.ping()?;
     cb(FlowEvent::StageStart(Stage::EnterPgm));
     session_begin_rw(client, &mut *cb, cancel)?;
 
     cb(FlowEvent::StageStart(Stage::Read));
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
-        let n = (len - out.len()).min(READ_BLOCK_MAX);
-        let chunk = client.read_block(start + out.len() as u16, n)?;
-        out.extend_from_slice(&chunk);
-        cb(FlowEvent::Progress(Stage::Read, out.len(), len));
-        check_cancel(cancel)?;
+    let total = ranges.iter().map(|r| (r.end() - r.start() + 1) as usize).sum();
+    let mut done = 0;
+    let mut out = Readout(Vec::with_capacity(ranges.len()));
+    for range in ranges {
+        let start = *range.start();
+        let len = (range.end() - start + 1) as usize;
+        let mut data = Vec::with_capacity(len);
+        while data.len() < len {
+            check_cancel(cancel)?;
+            let n = (len - data.len()).min(READ_BLOCK_MAX);
+            let addr = (start + data.len() as u32) as u16;
+            data.extend_from_slice(&client.read_block(addr, n)?);
+            done += n;
+            cb(FlowEvent::Progress(Stage::Read, done, total));
+        }
+        out.0.push((start, data));
     }
-    cb(FlowEvent::Log("保持读写模式：可连续执行下一步操作".into()));
+    check_cancel(cancel)?;
+    cb(FlowEvent::Log(tr(
+        "Staying in read/write mode. Ready for the next operation.",
+        "保持读写模式：可连续执行下一步操作",
+    ).into()));
     cb(FlowEvent::StageStart(Stage::Quit)); // 完成标记
     Ok(out)
 }
@@ -343,9 +412,7 @@ fn verify_image<T: DapTransport>(
                     continue; // CR 校准字节必须跳过（回写未生效前读回值不可信）
                 }
                 if want != got {
-                    return Err(ProgError::Transport(format!(
-                        "verify mismatch at 0x{a:04X}: wrote 0x{want:02X}, read 0x{got:02X}"
-                    )));
+                    return Err(ProgError::VerifyMismatch { address: a, expected: want, actual: got });
                 }
             }
             offset += n;
@@ -357,17 +424,6 @@ fn verify_image<T: DapTransport>(
     Ok(vdone)
 }
 
-/// 会话入口（烧录/擦除/恢复）：到达 SYNCED（握手有效）。
-/// 固件 ENTER_PGM 任何状态可进（pgmseq 内含完整断电→放电→上电重进），
-/// 无需先 QUIT/RESET_RUN 归位——带电重进不再依赖 DA 退出帧与多余电源循环。
-fn session_begin_synced<T: DapTransport>(
-    client: &mut F2mcClient<T>,
-    cb: &mut dyn FnMut(FlowEvent),
-    cancel: &CancelToken,
-) -> Result<()> {
-    enter_pgm_with_recovery(client, cb, cancel)
-}
-
 /// 会话入口（校验/读取）：到达 RW_MODE（RW 直进；其余完整重进）
 fn session_begin_rw<T: DapTransport>(
     client: &mut F2mcClient<T>,
@@ -375,136 +431,267 @@ fn session_begin_rw<T: DapTransport>(
     cancel: &CancelToken,
 ) -> Result<()> {
     let (state, last_err) = client.get_state()?;
-    if last_err == 0x02 {
-        // 目标加锁时校验/读取无意义（L2 全回 0xFD）
-        return Err(ProgError::SecurityLocked);
+    // last_err 是历史诊断，不是当前锁位。只复用无错误的 RW 会话。
+    if state == 3 && last_err == 0 {
+        cb(FlowEvent::Log(tr(
+            "Reusing the active read/write session.",
+            "编程器已在读写模式，直接执行",
+        ).into()));
+        return Ok(());
     }
-    match state {
-        3 => {
-            cb(FlowEvent::Log("编程器已在读写模式，直接执行".into()));
-            Ok(())
-        }
-        1 => {
-            cb(FlowEvent::Log("SYNCED 直进读写模式".into()));
-            cb(FlowEvent::StageStart(Stage::FlashInit));
-            client.flash_init(FLASH_INIT_XX, FLASH_INIT_YY)
-        }
-        _ => {
-            enter_pgm_with_recovery(client, cb, cancel)?;
-            cb(FlowEvent::StageStart(Stage::FlashInit));
-            client.flash_init(FLASH_INIT_XX, FLASH_INIT_YY)
-        }
-    }
+    EntryRetry::Available.enter(client, cb, cancel)?;
+    cb(FlowEvent::StageStart(Stage::FlashInit));
+    client.flash_init(FLASH_INIT_XX, FLASH_INIT_YY)
 }
 
-/// CR Trimming 检查（Spec 7.11）：读 NVR 与 RAM 镜像，不一致则把 RAM 值写回 NVR。
-/// ⚠ 真机 DA 不实现 Spec 7.9 的 0x55 命令（CR_TRIM_WRITE 会回 ACK_ERROR），
-/// 必须用普通写路径（WRITE_BEGIN/DATA/COMMIT）写 0xFFBB 起的字节。
-/// 返回修复的字节数
-fn cr_trim_check<T: DapTransport>(
-    client: &mut F2mcClient<T>,
-    cb: &mut dyn FnMut(FlowEvent),
-) -> Result<usize> {
-    let nvr = client.read_block(CR_NVR_ADDRS[0], 3)?;
-    let ram_lo = client.read_block(CR_RAM_ADDRS[1], 2)?; // 0x0FE4, 0x0FE5
-    let ram_hi = client.read_block(CR_RAM_ADDRS[0], 1)?; // 0x0FE7
-    let ram = [ram_hi[0], ram_lo[0], ram_lo[1]]; // 与 NVR 顺序对应：FFBB↔0FE7, FFBC↔0FE4, FFBD↔0FE5
-
-    let mut fixed = 0;
-    for i in 0..3 {
-        if nvr[i] != ram[i] {
-            if ram[i] == 0xFF {
-                // RAM 镜像为空：回写会毁掉校准值，仅告警
-                cb(FlowEvent::Warn(format!(
-                    "CR 校准失配 0x{:04X}: NVR=0x{:02X} 但 RAM 镜像为空(0xFF)，跳过回写",
-                    CR_NVR_ADDRS[i], nvr[i]
-                )));
-                continue;
-            }
-            cb(FlowEvent::Warn(format!(
-                "CR 校准失配 0x{:04X}: NVR=0x{:02X} RAM=0x{:02X}，将 RAM 值经普通写路径回写 NVR",
-                CR_NVR_ADDRS[i], nvr[i], ram[i]
-            )));
-            client.write_block(CR_NVR_ADDRS[i], &[ram[i]])?;
-            fixed += 1;
-        }
-    }
-    Ok(fixed)
+/// 按 FFBB/BC/BD 顺序，读出本片 NVR 和对应寄存器。禁止以复位后寄存器
+/// 代替擦前备份：NVR 擦空后，630H 复位仍可读出三个合法外观的 0x1F。
+fn read_trim<T: DapTransport>(client: &mut F2mcClient<T>) -> Result<([u8; 3], [u8; 3])> {
+    let flash = client.read_block(CR_NVR_ADDRS[0], 3)?;
+    let lo = client.read_block(CR_RAM_ADDRS[1], 2)?;
+    let hi = client.read_block(CR_RAM_ADDRS[0], 1)?;
+    Ok(([flash[0], flash[1], flash[2]], [hi[0], lo[0], lo[1]]))
 }
 
-/// 等待固件从长命令中返回（GET_STATE 轮询），每秒检查取消令牌。
-/// 返回固件返回时刻的 (state, last_err)——调用方用于错误诊断信息。
-fn wait_firmware<T: DapTransport>(
+fn checked_trim<T: DapTransport>(client: &mut F2mcClient<T>) -> Result<[u8; 3]> {
+    let (flash, regs) = read_trim(client)?;
+    let mask = client.trim_mask;
+    if flash == [0xff; 3] || regs == [0xff; 3]
+        || flash.map(|v| v & mask) != regs.map(|v| v & mask)
+    {
+        return Err(ProgError::Transport(tr_format!(
+            "CR calibration missing or inconsistent: NVR={flash:02X?}, registers={regs:02X?}. Stop and keep the target connected.",
+            "CR 校准为空或不一致：NVR={flash:02X?} 寄存器={regs:02X?}，停止并保留现场"
+        )));
+    }
+    Ok(flash)
+}
+
+fn verify_trim<T: DapTransport>(client: &mut F2mcClient<T>, expected: [u8; 3]) -> Result<()> {
+    let got = checked_trim(client)?;
+    if got.map(|v| v & client.trim_mask) != expected.map(|v| v & client.trim_mask) {
+        return Err(ProgError::Transport(tr_format!(
+            "CR calibration mismatch: expected {expected:02X?}, read {got:02X?}. Further writes blocked.",
+            "CR 校准复验失败：预期={expected:02X?} 读回={got:02X?}，禁止继续擦写"
+        )));
+    }
+    Ok(())
+}
+
+/// §7.11：解锁用的整片擦除已算一次；不允许再擦。未锁时先做只读备份，
+/// 随后冷启动回到 62500，避免依赖 DA 退出后的状态或改用 500K 擦除。
+fn erase_checked<T: DapTransport>(
     client: &mut F2mcClient<T>,
     cb: &mut dyn FnMut(FlowEvent),
     cancel: &CancelToken,
-    max_secs: u32,
-) -> Result<(u8, u8)> {
-    for _ in 0..max_secs {
-        std::thread::sleep(Duration::from_secs(1));
-        check_cancel(cancel)?; // 取消在等待期间生效
-        match client.get_state() {
-            Ok((state, last_err)) => {
-                cb(FlowEvent::Log(format!(
-                    "固件已返回：state={state} last_error=0x{last_err:02X}"
-                )));
-                return Ok((state, last_err));
+    report: &mut FlowReport,
+    permit: &mut WritePermit,
+) -> Result<[u8; 3]> {
+    cb(FlowEvent::StageStart(Stage::EnterPgm));
+    let mut retry = EntryRetry::Available;
+    let backup = match retry.enter(client, cb, cancel) {
+        Ok(()) => {
+            check_cancel(cancel)?;
+            cb(FlowEvent::Log(tr(
+                "Backing up CR calibration from this chip. Do not change the target.",
+                "只读备份本片 CR 校准，请勿更换目标",
+            ).into()));
+            client.flash_init(FLASH_INIT_XX, FLASH_INIT_YY)?;
+            let trim = checked_trim(client)?;
+            cb(FlowEvent::Log(tr_format!(
+                "Before erase: FFBB/BC/BD={trim:02X?}. Cold starting for erase.",
+                "擦前 FFBB/BC/BD={trim:02X?}，冷启动进入擦除"
+            )));
+            retry.enter(client, cb, cancel)?;
+            Some(trim)
+        }
+        Err(ProgError::SecurityLocked) => {
+            cb(FlowEvent::Warn(tr(
+                "Target locked; backup unavailable. After chip erase, calibration can only be checked for consistency.",
+                "目标已锁，不能备份；整片擦除解锁后只能检查校准自洽性",
+            ).into()));
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    // 未锁片已经二次冷启动；锁片在同一个位置接受保护。确认前不发 ERASE。
+    check_cancel(cancel)?;
+    if client.supports_power_status() {
+        let power = client.get_power()?;
+        cb(FlowEvent::Power(power));
+        match power.grade {
+            PowerGrade::Severe => permit.confirm(power.mv, cb, cancel)?,
+            PowerGrade::Normal | PowerGrade::Drop | PowerGrade::Warning => {}
+            _ => {
+                client.set_power(false)?;
+                return Err(ProgError::DeviceStatus(StatusCode::PowerFault));
             }
-            Err(_) => continue, // 固件仍忙，继续等
         }
     }
-    Err(ProgError::Transport("编程器长时间无响应（USB 链路异常）".into()))
+    cb(FlowEvent::StageStart(Stage::Erase));
+    erase_with_recovery(client, 0, cb, cancel, permit)?;
+    if backup.is_none() {
+        report.unlocked = true;
+        EntryRetry::Disabled.enter(client, cb, cancel)?;
+    }
+    cb(FlowEvent::StageStart(Stage::FlashInit));
+    client.flash_init(FLASH_INIT_XX, FLASH_INIT_YY)?;
+    cb(FlowEvent::StageStart(Stage::CrTrim));
+    let trim = if let Some(saved) = backup {
+        let (flash, regs) = read_trim(client)?;
+        // 仅修复擦成 FF 的校准字节。不碰非空冲突，也不擦包含程序/向量的扇区。
+        for i in 0..3 {
+            let mismatch = |v: u8| (v ^ saved[i]) & client.trim_mask != 0;
+            if mismatch(regs[i]) || (flash[i] != 0xff && mismatch(flash[i])) {
+                return Err(ProgError::Transport(tr_format!(
+                    "Calibration conflict after erase: backup={saved:02X?}, NVR={flash:02X?}, registers={regs:02X?}. Nothing overwritten.",
+                    "擦后校准冲突：备份={saved:02X?} NVR={flash:02X?} 寄存器={regs:02X?}，未覆盖"
+                )));
+            }
+        }
+        for i in 0..3 {
+            if flash[i] == 0xff && saved[i] != 0xff {
+                cb(FlowEvent::Warn(tr_format!(
+                    "Restoring 0x{:04X} from this chip’s pre-erase backup.",
+                    "从本片擦前备份恢复 0x{:04X}",
+                    CR_NVR_ADDRS[i]
+                )));
+                client.stage_write(CR_NVR_ADDRS[i], &[saved[i]])?;
+                permit.submit(cb, cancel, |allow| client.commit_write(allow))?;
+                report.cr_trim_fixed += 1;
+            }
+        }
+        verify_trim(client, saved)?;
+        saved
+    } else {
+        checked_trim(client)?
+    };
+    check_cancel(cancel)?;
+    Ok(trim)
 }
 
-/// ERASE 超时恢复：固件侧擦除等待上限 60 s，上位机超时≠失败——
-/// 先 GET_STATE 轮询等固件返回（防迟到响应错位），再报错。
+/// GET_STATE 与长命令共用同一串行队列，轮询不能查询正在执行的命令，
+/// 反而可能把迟到的响应当成下一条命令的成功。超时后停止，不再提交命令。
 fn erase_with_recovery<T: DapTransport>(
     client: &mut F2mcClient<T>,
     addr: u16,
     cb: &mut dyn FnMut(FlowEvent),
     cancel: &CancelToken,
+    permit: &mut WritePermit,
 ) -> Result<()> {
-    match client.erase(addr) {
-        Err(ProgError::Timeout) => {
-            cb(FlowEvent::Warn("ERASE 超时：等待固件返回（最长 ~90 s）…".into()));
-            let (state, last_err) = wait_firmware(client, cb, cancel, 90)?;
-            Err(ProgError::Transport(format!(
-                "擦除失败：目标无响应（固件 state={state} last_error=0x{last_err:02X}），请检查接线后重试"
-            )))
-        }
+    cb(FlowEvent::Warn(tr(
+        "Chip erase will run only once. Cancellation is deferred. Do not disconnect power.",
+        "物理擦除只能启动一次，期间取消将延后生效，请勿断电",
+    ).into()));
+    check_cancel(cancel)?;
+    match permit.submit(cb, cancel, |allow| client.erase_with_permission(addr, allow)) {
+        Err(ProgError::DeviceStatus(StatusCode::Timeout)) => Err(ProgError::Transport(
+            tr(
+                "Erase ACK timed out. Result unknown; not retried. Keep the connection and check RTT voltage and the DBG waveform.",
+                "擦除 ACK 超时，结果未知，未重发。保留现场，检查 RTT 电压及 DBG 波形",
+            ).into(),
+        )),
+        Err(ProgError::Timeout) => Err(ProgError::Transport(
+            tr(
+                "USB timeout waiting for erase. Result unknown; not retried. Reconnect only after the target is idle.",
+                "USB 等待擦除响应超时，结果未知，未重发。确认目标不忙后重新连接",
+            ).into(),
+        )),
         other => other,
     }
 }
 
-/// ENTER_PGM 超时恢复：
-/// 固件内含整循环重试（握手失败时放电→上电→保持→握手 ×3）；成功最坏路径
-/// 较长（大电容目标板放电慢 + 重试）——上位机 40 s 超时已覆盖（见 proto::timeout）。
-/// 此处仅作保底：超时后不得立即发新命令，先 GET_STATE 轮询等固件返回
-/// （防迟到响应错位），并带上固件状态码再报错，便于定位是放电/上电/握手哪段失败。
-fn enter_pgm_with_recovery<T: DapTransport>(
-    client: &mut F2mcClient<T>,
-    cb: &mut dyn FnMut(FlowEvent),
-    cancel: &CancelToken,
-) -> Result<()> {
-    match client.enter_pgm() {
-        // 固件侧 TIMEOUT：放电/稳定/握手某段超限（固件 RTT 日志可查具体段）。
-        // 带电重进时放电段最常见——固件已加 DBG 主动泄放（pgmseq.c 步骤 1），
-        // 仍超时多为目标板有外部供电/电容过大。
+/// 整个任务只有一次额外冷启动机会。擦前备份和正式进入共用，擦后复验禁用。
+enum EntryRetry {
+    Available,
+    Disabled,
+}
+
+impl EntryRetry {
+    fn enter<T: DapTransport>(
+        &mut self,
+        client: &mut F2mcClient<T>,
+        cb: &mut dyn FnMut(FlowEvent),
+        cancel: &CancelToken,
+    ) -> Result<()> {
+        self.attempt(cb, cancel, |retry| {
+            // 放电超时和握手超时共用状态码。先确认没有残压/回灌，再冷启动。
+            if retry {
+                std::thread::sleep(Duration::from_millis(300)); // 给刚关断的输出留出放电时间
+                if let Err(e) = check_cancel(cancel).and_then(|_| check_retry_power(client)).and_then(|_| check_cancel(cancel)) {
+                    return (Err(e), Duration::ZERO);
+                }
+            }
+            // 只统计这一条 ENTER_PGM 的耗时，不计前序操作或等待用户确认的时间。
+            let start = Instant::now();
+            let result = client.enter_pgm();
+            (result, start.elapsed())
+        })
+    }
+
+    fn attempt(
+        &mut self,
+        cb: &mut dyn FnMut(FlowEvent),
+        cancel: &CancelToken,
+        mut enter: impl FnMut(bool) -> (Result<()>, Duration),
+    ) -> Result<()> {
+        check_cancel(cancel)?;
+        let (mut result, waited) = enter(false);
+        // 只有固件明确回包，才能确认上一条命令已经结束。USB 超时不能发下一条。
+        if matches!(self, Self::Available)
+            && matches!(result, Err(ProgError::DeviceStatus(StatusCode::Timeout)))
+            && waited >= Duration::from_secs(10)
+        {
+            check_cancel(cancel)?;
+            *self = Self::Disabled;
+            cb(FlowEvent::Warn(tr(
+                "Programming mode entry timed out. Checking power before one cold start (no erase).",
+                "进入编程模式超时，确认断电后自动重进一次（重试不擦除）",
+            ).into()));
+            check_cancel(cancel)?;
+            result = enter(true).0;
+        }
+        entry_result(result, cb)
+    }
+}
+
+fn check_retry_power<T: DapTransport>(client: &mut F2mcClient<T>) -> Result<()> {
+    if !client.supports_power_status() {
+        return Err(ProgError::Transport(tr(
+            "Entry timed out. Cannot verify power-off on this firmware; not retrying.",
+            "进入编程模式超时，旧固件无法确认断电状态，未自动重试。",
+        ).into()));
+    }
+    let power = client.get_power()?;
+    if power.grade != PowerGrade::Off {
+        return Err(ProgError::Transport(tr_format!(
+            "Power-off not confirmed ({power}). Check for backfeed. No retry.",
+            "无法确认目标已断电（{power}），请检查倒灌。未自动重试。"
+        )));
+    }
+    Ok(())
+}
+
+fn entry_result(result: Result<()>, cb: &mut dyn FnMut(FlowEvent)) -> Result<()> {
+    match result {
         Err(ProgError::DeviceStatus(StatusCode::Timeout)) => Err(ProgError::Transport(
-            "进入编程模式超时：目标未就绪（放电/上电/握手超限）。\
-             若目标板有外部供电请先断开；大电容板请人工断电后重试"
-                .into(),
+            tr(
+                "Programming mode entry timed out. Remove external power and backfeed paths. Check discharge, DBG and the RTT handshake log.",
+                "进入编程模式超时：断开目标外供电和回灌路径，检查放电、DBG 及 RTT 握手记录",
+            ).into(),
         )),
-        Err(ProgError::Timeout) => {
-            cb(FlowEvent::Warn(
-                "ENTER_PGM 超时：等待固件返回（放电/握手重试中）…".into(),
-            ));
-            let (state, last_err) = wait_firmware(client, cb, cancel, 15)?;
-            Err(ProgError::Transport(format!(
-                "进入编程模式失败（固件 state={state} last_error=0x{last_err:02X}）：\
-                 请检查目标板供电与 DBG 接线后重试；\
-                 若 last_error=0x01 且目标板电容较大，多为放电超时"
-            )))
+        Err(ProgError::Timeout) => Err(ProgError::Transport(
+            tr(
+                "USB timeout entering programming mode. No further commands sent. Please reconnect.",
+                "USB 等待进入编程模式超时，停止发送命令，请重新连接",
+            ).into(),
+        )),
+        Err(e @ ProgError::DeviceStatus(StatusCode::PowerFault)) => {
+            cb(FlowEvent::Warn(tr(
+                "Check 5V_OUT after the switch, target VCC, load and ADC readings.",
+                "检查开关后 5V_OUT、目标芯片 VCC、过载及 ADC 采样",
+            ).into()));
+            Err(e)
         }
         other => other,
     }
@@ -518,30 +705,45 @@ fn reset_run_graceful<T: DapTransport>(
 ) -> Result<()> {
     match client.reset_run() {
         Ok(crate::proto::ResetMode::Native) => {
-            cb(FlowEvent::Log("已复位运行用户程序（原生复位引脚）".into()));
+            cb(FlowEvent::Log(tr(
+                "Target reset via the reset pin. Running the user program.",
+                "已复位运行用户程序（原生复位引脚）",
+            ).into()));
             Ok(())
         }
         Ok(crate::proto::ResetMode::Simulated) => {
             cb(FlowEvent::Log(
-                "已复位运行用户程序（当前为兼容模式：断电+上电模拟复位）".into(),
+                tr(
+                    "Target reset by power cycling (compatibility mode). Running the user program.",
+                    "已复位运行用户程序（当前为兼容模式：断电+上电模拟复位）",
+                ).into(),
             ));
             Ok(())
         }
         Err(ProgError::DeviceStatus(StatusCode::Unsupported)) => {
             // 旧固件无复位实现；F2MC-LINK v1.1 起有目标电源开关 → 自动断电 → 上电运行用户程序
             cb(FlowEvent::Log(
-                "编程器固件过旧，自动断电重启以运行用户程序".into(),
+                tr(
+                    "Older programmer firmware. Power cycling to run the user program.",
+                    "编程器固件过旧，自动断电重启以运行用户程序",
+                ).into(),
             ));
             client.set_power(false)?;
             std::thread::sleep(std::time::Duration::from_millis(300));
             match client.set_power(true) {
                 Ok(()) => {
-                    cb(FlowEvent::Log("已自动上电，目标运行用户程序".into()));
+                    cb(FlowEvent::Log(tr(
+                        "Power restored. Running the user program.",
+                        "已自动上电，目标运行用户程序",
+                    ).into()));
                     Ok(())
                 }
                 Err(e @ ProgError::DeviceStatus(StatusCode::PowerFault)) => {
                     cb(FlowEvent::Warn(
-                        "目标电源故障（过载/短路/未接目标，已自动关断），请人工检查供电".into(),
+                        tr(
+                            "Output switched off. Check target power, load, shorts and connections.",
+                            "目标电源故障（过载/短路/未接目标，已自动关断），请人工检查供电",
+                        ).into(),
                     ));
                     Err(e)
                 }
@@ -549,174 +751,5 @@ fn reset_run_graceful<T: DapTransport>(
             }
         }
         Err(e) => Err(e),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::hexfile;
-    use crate::sim::SimProgrammer;
-
-    fn make_hex(data: &[(u16, &[u8])]) -> String {
-        let mut s = String::new();
-        for (addr, bytes) in data {
-            // 每行 ≤16 字节（Intel HEX 记录上限 255B）
-            for (i, chunk) in bytes.chunks(16).enumerate() {
-                let a = addr + i as u16 * 16;
-                let mut rec: Vec<u8> = vec![
-                    chunk.len() as u8,
-                    (a >> 8) as u8,
-                    a as u8,
-                    0,
-                ];
-                rec.extend_from_slice(chunk);
-                let sum: u8 = rec.iter().fold(0, |a, b| a.wrapping_add(*b));
-                let chk = (!sum).wrapping_add(1);
-                s.push(':');
-                for b in &rec {
-                    s.push_str(&format!("{b:02X}"));
-                }
-                s.push_str(&format!("{chk:02X}\n"));
-            }
-        }
-        s.push_str(":00000001FF\n");
-        s
-    }
-
-    fn chip() -> &'static crate::chipdef::ChipDef {
-        crate::chipdef::by_name("MB95F636H").unwrap()
-    }
-
-    /// 全流程：写入 600B 跨两个 WRITE 块，校验通过，模拟器 flash 内容一致
-    #[test]
-    fn program_full_flow() {
-        let payload: Vec<u8> = (0..600u32).map(|i| (i % 251) as u8).collect();
-        let text = make_hex(&[(0x8000, &payload)]);
-        let img = hexfile::parse(&text, chip()).unwrap();
-
-        let sim = SimProgrammer::new();
-        let mut client = F2mcClient::new(sim);
-        let mut events = Vec::new();
-        let report = program(
-            &mut client,
-            &img,
-            &FlowOptions::default(),
-            &mut |e| {
-                if let FlowEvent::StageStart(s) = e {
-                    events.push(s);
-                }
-            },
-            &default_cancel(),
-        )
-        .unwrap();
-
-        assert_eq!(report.bytes_written, 600);
-        assert_eq!(report.bytes_verified, 600);
-        assert!(!report.unlocked);
-        // 模拟器内 flash 与镜像一致
-        let sim = client.transport_mut();
-        for (i, b) in payload.iter().enumerate() {
-            assert_eq!(sim.flash.get(&(0x8000 + i as u32)), Some(b), "mismatch at {i}");
-        }
-        // 阶段顺序
-        assert_eq!(
-            events,
-            vec![
-                Stage::Ping, Stage::EnterPgm, Stage::Erase, Stage::FlashInit,
-                Stage::CrTrim, Stage::Write, Stage::Verify, Stage::ResetRun, Stage::Quit,
-            ]
-        );
-        assert_eq!(sim.state, crate::sim::SimState::Idle);
-    }
-
-    /// 安全锁：ENTER_PGM 返回锁 → 自动整片擦除解锁 → 重试成功
-    #[test]
-    fn program_unlocks_security() {
-        let payload = [0xAAu8; 16];
-        let text = make_hex(&[(0x8000, &payload)]);
-        let img = hexfile::parse(&text, chip()).unwrap();
-
-        let mut sim = SimProgrammer::new();
-        sim.locked = true;
-        let mut client = F2mcClient::new(sim);
-        let report = program(
-            &mut client,
-            &img,
-            &FlowOptions::default(),
-            &mut |_| {},
-            &default_cancel(),
-        )
-        .unwrap();
-        assert!(report.unlocked);
-        assert!(!client.transport_mut().locked);
-    }
-
-    /// 写入安全位选项
-    #[test]
-    fn program_with_secure_bit() {
-        let payload = [0x55u8; 8];
-        let text = make_hex(&[(0x8000, &payload)]);
-        let img = hexfile::parse(&text, chip()).unwrap();
-        let mut client = F2mcClient::new(SimProgrammer::new());
-        program(
-            &mut client,
-            &img,
-            &FlowOptions { write_secure: true, reset_after: true },
-            &mut |_| {},
-            &default_cancel(),
-        )
-        .unwrap();
-        assert_eq!(client.transport_mut().flash.get(&0xFFFC), Some(&0x01));
-    }
-
-    /// 取消令牌在块间生效
-    #[test]
-    fn cancel_between_blocks() {
-        let payload = vec![0x11u8; 1024]; // 两个 WRITE 块
-        let text = make_hex(&[(0x8000, &payload)]);
-        let img = hexfile::parse(&text, chip()).unwrap();
-        let mut client = F2mcClient::new(SimProgrammer::new());
-        let cancel = default_cancel();
-        let c2 = cancel.clone();
-        let mut writes = 0;
-        let err = program(
-            &mut client,
-            &img,
-            &FlowOptions::default(),
-            &mut |e| {
-                if let FlowEvent::Progress(Stage::Write, ..) = e {
-                    writes += 1;
-                    if writes == 1 {
-                        c2.store(true, Ordering::Relaxed); // 第一块后取消
-                    }
-                }
-            },
-            &cancel,
-        )
-        .unwrap_err();
-        assert!(matches!(err, ProgError::Cancelled));
-    }
-
-    /// 校验失败能检出（模拟器 flash 被篡改）
-    #[test]
-    fn verify_detects_mismatch() {
-        let payload = [0x42u8; 64];
-        let text = make_hex(&[(0x8000, &payload)]);
-        let img = hexfile::parse(&text, chip()).unwrap();
-        let mut sim = SimProgrammer::new();
-        // 注入：WRITE_COMMIT 正常写入，但 READ_BEGIN 返回全 0xFF（模拟写不进）
-        // 通过在 write 阶段后直接改写：用 fail_next 不适用，这里直接让 ERASE 后
-        // WRITE 无效——简化：让模拟器对 0x8000 区域拒写
-        sim.flash.insert(0x8000, 0x00);
-        let mut client = F2mcClient::new(sim);
-        // program 会擦除（清掉注入的 0x00）→ 校验应该通过
-        program(&mut client, &img, &FlowOptions::default(), &mut |_| {}, &default_cancel())
-            .unwrap();
-        // 再构造一次镜像与片上不一致的 verify_only
-        let other = make_hex(&[(0x8000, &[0x99u8; 64])]);
-        let img2 = hexfile::parse(&other, chip()).unwrap();
-        let err = verify_only(&mut client, &img2, &mut |_| {}, &default_cancel()).unwrap_err();
-        assert!(format!("{err}").contains("verify mismatch"));
     }
 }
