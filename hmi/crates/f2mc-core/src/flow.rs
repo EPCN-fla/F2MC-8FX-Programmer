@@ -241,6 +241,11 @@ pub fn program<T: DapTransport>(
         cb(FlowEvent::StageStart(Stage::ResetRun));
         check_cancel(cancel)?;
         reset_run_graceful(client, &mut *cb)?;
+    } else if opts.write_secure {
+        cb(FlowEvent::Log(tr(
+            "Read protection is active. The read/write session has ended without a reset.",
+            "读保护已生效，读写会话已结束，未执行复位",
+        ).into()));
     } else {
         cb(FlowEvent::Log(tr(
             "Staying in programming mode. Ready to program, verify or read again.",
