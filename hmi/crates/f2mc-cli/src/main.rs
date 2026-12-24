@@ -23,13 +23,11 @@ use f2mc_core::chipdef;
 use f2mc_core::flow::{self, FlowEvent, FlowOptions};
 use f2mc_core::hexfile;
 use f2mc_core::proto::F2mcClient;
+use f2mc_core::readout::{ReadFormat, ReadMode};
 use f2mc_core::transport::{self, DapTransport};
 use f2mc_core::ProgError;
 
 const DEFAULT_CHIP: &str = "MB95F636H";
-/// readout 固定全地址空间（双 bank 布局，含 IO/RAM 区无妨）
-const READOUT_START: u16 = 0x1000;
-const READOUT_LEN: usize = 0xF000;
 
 /// OpenOCD 风格信息日志
 fn info(msg: &str) {
@@ -70,9 +68,17 @@ impl Args {
                 "--secure" => a.secure = true,
                 "--reset" => a.reset = true,
                 "--no-reset" => a.reset = false,
-                other if other.starts_with("--") => return Err(format!("未知选项 {other}")),
+                other if other.starts_with('-') => return Err(format!("未知选项 {other}")),
                 other => a.positional.push(other.to_string()),
             }
+        }
+        let expected = match a.positional.first().map(String::as_str) {
+            Some("probes" | "erase" | "recover") => 1,
+            Some("program" | "verify" | "readout") => 2,
+            _ => return Err("未知或缺少命令".into()),
+        };
+        if a.positional.len() != expected {
+            return Err("参数数量错误，请查看 --help".into());
         }
         Ok(a)
     }
@@ -81,12 +87,16 @@ impl Args {
 /// 打开编程器通道并构造 L1 客户端
 fn open_client() -> Result<F2mcClient<Box<dyn DapTransport>>, String> {
     let channels = transport::enumerate();
-    let ch = channels
-        .first()
-        .ok_or_else(|| "未找到 CMSIS-DAP 编程器（检查 USB 连接）".to_string())?;
+    let ch = match channels.as_slice() {
+        [channel] => channel,
+        [] => return Err("未找到 CMSIS-DAP 编程器（检查 USB 连接）".into()),
+        _ => return Err("检测到多个编程器通道，请仅保留目标编程器或在 GUI 中选择通道".into()),
+    };
     info(&format!("使用通道：{ch}"));
     let t = transport::open(ch).map_err(|e| format!("打开通道失败：{e}"))?;
-    Ok(F2mcClient::new(t))
+    let mut client = F2mcClient::new(t);
+    client.ping().map_err(map_err)?; // SET_CHIP 前先确认设备身份
+    Ok(client)
 }
 
 /// 读取并清洗烧录镜像，打印摘要与告警
@@ -118,6 +128,9 @@ fn on_event(e: FlowEvent) {
         }
         FlowEvent::Log(m) => info(&m),
         FlowEvent::Warn(m) => warn(&m),
+        FlowEvent::Power(power) => info(&power.to_string()),
+        // CLI 不代替用户确认；丢弃答复通道，流程立即返回严重欠压错误。
+        FlowEvent::ConfirmLowVoltage { .. } => warn("请检查供电，或使用 GUI 确认严重欠压风险"),
     }
 }
 
@@ -154,8 +167,9 @@ fn cmd_program(image: &str, a: &Args) -> Result<(), String> {
 
 /// 把型号名下发给编程器（固件按系列匹配内嵌 DA，docs/DA 结构解析.md）
 fn apply_chip(client: &mut F2mcClient<Box<dyn DapTransport>>, a: &Args) -> Result<(), String> {
+    let chip = chipdef::by_name(&a.chip).ok_or_else(|| format!("未知型号 {}", a.chip))?;
     client
-        .set_chip(&a.chip)
+        .set_chip(&chip.name)
         .map_err(|e| format!("SET_CHIP 失败：{e}"))
 }
 
@@ -172,8 +186,9 @@ fn cmd_verify(image: &str, a: &Args) -> Result<(), String> {
 }
 
 /// `erase` 子命令：仅整片擦除
-fn cmd_erase(_a: &Args) -> Result<(), String> {
+fn cmd_erase(a: &Args) -> Result<(), String> {
     let mut client = open_client()?;
+    apply_chip(&mut client, a)?;
     flow::erase_only(&mut client, &mut on_event, &flow::default_cancel()).map_err(map_err)?;
     info("擦除完成");
     let _ = client.disconnect();
@@ -182,57 +197,28 @@ fn cmd_erase(_a: &Args) -> Result<(), String> {
 
 /// `recover` 子命令：烧录恢复（强制进入含整循环重试 + 整片擦除）
 /// 用于上次烧录异常（如错配 DA 写坏目标 Flash）导致无法正常烧录时
-fn cmd_recover(_a: &Args) -> Result<(), String> {
+fn cmd_recover(a: &Args) -> Result<(), String> {
     let mut client = open_client()?;
+    apply_chip(&mut client, a)?;
     flow::recover(&mut client, &mut on_event, &flow::default_cancel()).map_err(map_err)?;
     info("恢复完成");
     let _ = client.disconnect();
     Ok(())
 }
 
-/// `readout` 子命令：全地址空间读回并保存为 Intel HEX
+/// `readout` 子命令：按型号映射保存完整 Intel HEX，不填充段间空洞。
 fn cmd_readout(out: &str, a: &Args) -> Result<(), String> {
+    let chip = chipdef::by_name(&a.chip).ok_or_else(|| format!("未知型号 {}", a.chip))?;
     let mut client = open_client()?;
     apply_chip(&mut client, a)?;
-    let data = flow::read_out(
-        &mut client,
-        READOUT_START,
-        READOUT_LEN,
-        &mut on_event,
-        &flow::default_cancel(),
-    )
-    .map_err(map_err)?;
-    write_hex(out, READOUT_START as u32, &data)?;
-    info(&format!("已保存 {out}（{} 字节）", data.len()));
+    let data = flow::read_flash(&mut client, chip, &mut on_event, &flow::default_cancel())
+        .map_err(map_err)?;
     let _ = client.disconnect();
+    data.encode(ReadMode::Full, ReadFormat::IntelHex)
+        .and_then(|bytes| std::fs::write(out, bytes))
+        .map_err(|e| format!("写入 {out} 失败：{e}"))?;
+    info(&format!("已保存 {out}（{} 字节）", data.total_bytes()));
     Ok(())
-}
-
-/// 将读回数据写成 Intel HEX 文件（16 B/记录，含扩展线性地址记录）
-fn write_hex(path: &str, base: u32, data: &[u8]) -> Result<(), String> {
-    let mut s = String::new();
-    for (i, chunk) in data.chunks(16).enumerate() {
-        let addr = base + (i * 16) as u32;
-        let ext = (addr >> 16) as u8;
-        let mut rec = vec![16u8, (addr >> 8) as u8, addr as u8, 0];
-        rec.extend_from_slice(chunk);
-        let mut line = String::new();
-        if ext > 0 {
-            let r = [2u8, 0, 0, 4, 0, ext];
-            let sum: u8 = r.iter().fold(0, |a, b| a.wrapping_add(*b));
-            line.push_str(&format!(":02000004{:04X}{:02X}\n", ext as u16, (!sum).wrapping_add(1)));
-        }
-        let sum: u8 = rec.iter().fold(0, |a, b| a.wrapping_add(*b));
-        let chk = (!sum).wrapping_add(1);
-        line.push(':');
-        for b in &rec {
-            line.push_str(&format!("{b:02X}"));
-        }
-        line.push_str(&format!("{chk:02X}\n"));
-        s.push_str(&line);
-    }
-    s.push_str(":00000001FF\n");
-    std::fs::write(path, s).map_err(|e| format!("写入 {path} 失败：{e}"))
 }
 
 /// `probes` 子命令：枚举 CMSIS-DAP 通道
@@ -249,6 +235,28 @@ fn cmd_probes() -> Result<(), String> {
 
 // ---------------------------------------------------------------- OpenOCD shim
 
+/// 在访问设备之前检查整组命令，避免先擦写后才发现参数无效或重复烧录。
+fn validate_shim_commands(commands: &[String]) -> Result<(), String> {
+    let mut ended = false;
+    let mut programmed = false;
+    for command in commands {
+        let tokens: Vec<_> = command.split_whitespace().collect();
+        match tokens.as_slice() {
+            [] => continue,
+            ["exit" | "shutdown"] => ended = true,
+            _ if ended => return Err("退出命令之后不能再执行操作".into()),
+            ["program", _, options @ ..] if !programmed
+                && options.iter().all(|opt| matches!(*opt, "verify" | "reset" | "exit")) => {
+                programmed = true;
+                ended = options.contains(&"exit");
+            }
+            ["verify_image", _] | ["init" | "targets" | "halt" | "reset"] => {}
+            _ => return Err(format!("无效或重复的桥接命令：{command}")),
+        }
+    }
+    Ok(())
+}
+
 /// 解析 openocd 风格参数：-s 忽略；-f 指定 F2MC 目标 cfg（实际解析，见 load_cfg）；
 /// -c 收集命令串
 /// 支持：program <file> [verify] [reset] exit、verify_image <file>、shutdown、init
@@ -264,18 +272,21 @@ fn run_openocd_shim(argv: &[String]) -> Result<(), String> {
     let mut it = argv.iter().peekable();
     while let Some(s) = it.next() {
         match s.as_str() {
+            "--openocd" => {}
             "-s" | "--search" => {
-                let _ = it.next(); // 路径参数忽略
+                it.next().ok_or("-s 缺参数")?; // 路径参数忽略
             }
             "-f" | "--file" => {
+                if cfg_path.is_some() { return Err("只能指定一份 F2MC 配置".into()); }
                 cfg_path = Some(it.next().ok_or("-f 缺参数")?.clone());
             }
             "-c" | "--command" => {
                 cmds.push(it.next().ok_or("-c 缺参数")?.clone());
             }
-            _ => {}
+            other => return Err(format!("未知的桥接参数 {other}")),
         }
     }
+    validate_shim_commands(&cmds)?;
     info("f2mc-programmer-cli OpenOCD 兼容模式（F2MC vendor 协议桥接）");
 
     // -f cfg：解析 set F2MC_CHIP / F2MC_SECURE / F2MC_RESET（环境变量已作默认值）
@@ -292,7 +303,7 @@ fn run_openocd_shim(argv: &[String]) -> Result<(), String> {
             "program" => {
                 // program <file> [verify] [reset] [exit]；reset 关键字优先于 cfg 默认
                 let file = tokens.get(1).ok_or("program 缺文件名")?;
-                if tokens.iter().any(|t| *t == "reset") {
+                if tokens.contains(&"reset") {
                     a.reset = true;
                 }
                 cmd_program(file, &a)?;
@@ -361,7 +372,11 @@ OpenOCD 兼容外壳（把本程序当 openocd 调用）：
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.is_empty() || argv[0] == "-h" || argv[0] == "--help" {
+    if argv.len() == 1 && matches!(argv[0].as_str(), "--version" | "-V") {
+        println!("f2mc-programmer-cli {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    if argv.is_empty() || argv.iter().any(|arg| matches!(arg.as_str(), "-h" | "--help")) {
         usage();
         return ExitCode::FAILURE;
     }

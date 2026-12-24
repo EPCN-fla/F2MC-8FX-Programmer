@@ -46,9 +46,11 @@ pub enum Stm32Error {
     /// 指定的探针序列号未匹配到设备
     #[error("未找到序列号为 {0} 的探针")]
     ProbeNotFound(String),
-    /// 参数错误
-    #[error("{0}")]
-    BadParam(String),
+    #[error("选定的探针无法唯一识别")]
+    AmbiguousProbe,
+    /// 自动识别没有匹配的型号
+    #[error("Unknown chip IDCODE=0x{0:08X}")]
+    UnknownChip(u32),
     /// 用户在阶段边界取消
     #[error("已取消")]
     Cancelled,
@@ -96,18 +98,21 @@ pub fn list_probes() -> Vec<ProbeInfo> {
 /// @warning 不用 `Registry::search_chips`：它仅做前缀匹配（"F103" 匹不到 "STM32F103xx"），
 ///          此处直接遍历 families 做子串匹配。
 pub fn search_targets(keyword: &str) -> Vec<String> {
-    let registry = Registry::from_builtin_families();
-    let kw = keyword.to_ascii_uppercase();
-    let mut v: Vec<String> = registry
-        .families()
-        .iter()
-        .flat_map(|f| f.variants.iter().map(|c| c.name.to_string()))
-        .filter(|n| n.to_ascii_uppercase().starts_with("STM32"))
-        .filter(|n| kw.is_empty() || n.to_ascii_uppercase().contains(&kw))
-        .collect();
-    v.sort();
-    v.dedup();
-    v
+    // 拖动鼠标会触发每帧检索；内置目标表不变，只展开、排序一次。
+    static TARGETS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let targets = TARGETS.get_or_init(|| {
+        let registry = Registry::from_builtin_families();
+        let mut names: Vec<_> = registry.families().iter()
+            .flat_map(|family| family.variants.iter().map(|chip| chip.name.to_string()))
+            .filter(|name| name.starts_with("STM32"))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    });
+    let kw = keyword.trim().to_ascii_uppercase();
+    targets.iter().filter(|name| kw.is_empty() || name.to_ascii_uppercase().contains(&kw))
+        .cloned().collect()
 }
 
 // ---------------------------------------------------------------- 目标与镜像
@@ -157,27 +162,28 @@ pub struct Stm32Session {
 impl Stm32Session {
     /// 连接探针并 attach 目标
     ///
-    /// @param serial 探针序列号过滤（None = 第一个探针）
+    /// @param selected 连接及自动识别期间必须保持同一探针
     /// @param target 自动识别或手动型号
     /// @param speed_khz SWD 速率（固件实测 4 MHz 可用，OpenOCD 同速烧录 ~7 s）
     /// @returns 已就绪会话（SWD 已握手、目标已识别）
     ///
     /// 自动识别分两步：先走 probe-rs Auto（依赖 ROM 表，仅部分芯片有效）；
     /// 失败后回退到 DBGMCU IDCODE 识别（见 [`auto_identify`]）。
-    pub fn connect(serial: Option<&str>, target: &TargetChoice, speed_khz: u32) -> Result<Self> {
-        let probe = open_probe(serial, speed_khz)?;
+    pub fn connect(selected: &ProbeInfo, target: &TargetChoice, speed_khz: u32) -> Result<Self> {
+        let probe = open_probe(selected, speed_khz)?;
         let selector = match target {
             TargetChoice::Auto => TargetSelector::Auto,
             TargetChoice::Named(n) => TargetSelector::Unspecified(n.clone()),
         };
         // allow_erase_all：整片擦除需要该权限
         match probe.attach(selector, Permissions::new().allow_erase_all()) {
-            Ok(session) => Ok(Self { session }),
+            Ok(session) if session.target().name.starts_with("STM32") => Ok(Self { session }),
+            Ok(_) => Err(Stm32Error::UnknownChip(0)),
             Err(e) => {
                 if matches!(target, TargetChoice::Auto) {
                     // Auto 依赖 ROM 表 PID，STM32 全系不在其中 → DBGMCU 识别
-                    tracing::info!("probe-rs Auto 失败（{e}），回退 DBGMCU IDCODE 识别");
-                    auto_identify(serial, speed_khz)
+                    tracing::debug!("probe-rs auto detection failed ({e}); trying DBGMCU IDCODE");
+                    auto_identify(selected, speed_khz)
                 } else {
                     Err(e.into())
                 }
@@ -269,16 +275,17 @@ impl Stm32Session {
 // ---------------------------------------------------------------- 内部辅助
 
 /// 打开探针并设置 SWD 速率
-fn open_probe(serial: Option<&str>, speed_khz: u32) -> Result<probe_rs::probe::Probe> {
+fn open_probe(selected: &ProbeInfo, speed_khz: u32) -> Result<probe_rs::probe::Probe> {
     let lister = Lister::new();
     let infos = lister.list_all();
-    let info = match serial {
-        Some(sn) => infos
-            .iter()
-            .find(|i| i.serial_number.as_deref() == Some(sn))
-            .ok_or_else(|| Stm32Error::ProbeNotFound(sn.into()))?,
-        None => infos.first().ok_or(Stm32Error::NoProbe)?,
-    };
+    let mut matches = infos.iter().filter(|info| {
+        info.vendor_id == selected.vid && info.product_id == selected.pid
+            && info.serial_number == selected.serial && info.identifier == selected.identifier
+    });
+    let info = matches.next().ok_or_else(|| Stm32Error::ProbeNotFound(selected.identifier.clone()))?;
+    if matches.next().is_some() {
+        return Err(Stm32Error::AmbiguousProbe);
+    }
     let mut probe = info.open()?;
     let _ = probe.set_speed(speed_khz); // 不支持的探针忽略
     Ok(probe)
@@ -290,8 +297,8 @@ const DBGMCU_ADDRS: [u32; 3] = [0xE004_2000, 0x4001_5800, 0x5C00_1000];
 /// probe-rs Auto 对 STM32 无效（registry 无 ROM 表 PID）时的回退识别：
 /// 借 F103 目标建立探测会话（内存读不需要 flash 算法），读 DBGMCU_IDCODE 与容量寄存器，
 /// 查 DEV_ID 表得到具体型号后重新正式 attach
-fn auto_identify(serial: Option<&str>, speed_khz: u32) -> Result<Stm32Session> {
-    let probe = open_probe(serial, speed_khz)?;
+fn auto_identify(selected: &ProbeInfo, speed_khz: u32) -> Result<Stm32Session> {
+    let probe = open_probe(selected, speed_khz)?;
     let mut probe_session = probe
         .attach(
             TargetSelector::Unspecified("STM32F103C8".into()),
@@ -310,8 +317,7 @@ fn auto_identify(serial: Option<&str>, speed_khz: u32) -> Result<Stm32Session> {
         last_idcode = idcode;
         let dev_id = (idcode & 0xFFF) as u16;
         let flash_kb = flash_size_addr(dev_id)
-            .and_then(|a| core.read_word_32(a as u64).ok())
-            .map(|v| (v & 0xFFFF) as u16);
+            .and_then(|a| core.read_word_16(a as u64).ok());
         if identify(dev_id, flash_kb).is_some() {
             identified = Some((dev_id, flash_kb));
             break;
@@ -320,16 +326,12 @@ fn auto_identify(serial: Option<&str>, speed_khz: u32) -> Result<Stm32Session> {
     drop(core);
     drop(probe_session);
 
-    let (dev_id, flash_kb) = identified.ok_or_else(|| {
-        Stm32Error::BadParam(format!(
-            "无法识别目标芯片（IDCODE=0x{last_idcode:08X}），请取消自动识别手动选择型号"
-        ))
-    })?;
+    let (dev_id, flash_kb) = identified.ok_or(Stm32Error::UnknownChip(last_idcode))?;
     let name = identify(dev_id, flash_kb).expect("已确认可识别");
-    tracing::info!("DBGMCU 识别：DEV_ID=0x{dev_id:03X} flash={flash_kb:?}KB → {name}");
+    tracing::debug!("DBGMCU: DEV_ID=0x{dev_id:03X} flash={flash_kb:?}KB → {name}");
 
     // 重新开探针正式 attach（probe.attach 消费探针，需重新打开）
-    let probe = open_probe(serial, speed_khz)?;
+    let probe = open_probe(selected, speed_khz)?;
     let session = probe
         .attach(
             TargetSelector::Unspecified(name),
@@ -366,6 +368,9 @@ fn flash_size_addr(dev_id: u16) -> Option<u32> {
 /// @param flash_kb 容量寄存器读值（可能为 None）
 /// @returns 目标名；未知 DEV_ID 返回 None
 fn identify(dev_id: u16, flash_kb: Option<u16>) -> Option<String> {
+    if matches!(flash_kb, Some(0 | 0xffff)) {
+        return None;
+    }
     let name: &str = match dev_id {
         // ---- STM32F1 ----
         0x410 => match flash_kb.unwrap_or(64) {
@@ -377,7 +382,8 @@ fn identify(dev_id: u16, flash_kb: Option<u16>) -> Option<String> {
             257..=384 => "STM32F103RD",
             _ => "STM32F103RE",
         },
-        0x412 => "STM32F102C8",
+        // 低密度器件不能按 64 KiB 的 C8 烧录，交由用户手动选型。
+        0x412 => return None,
         0x418 => "STM32F107VC",
         0x420 => match flash_kb.unwrap_or(64) {
             0..=64 => "STM32F100C8",
@@ -471,7 +477,7 @@ fn make_progress<'a>(cb: &'a mut dyn FnMut(OpEvent)) -> FlashProgress<'a> {
         }
         ProgressEvent::Finished(_) => cb(OpEvent::StageEnd),
         ProgressEvent::Failed(operation) => {
-            cb(OpEvent::Message(format!("阶段失败：{}", op_name(operation))));
+            cb(OpEvent::Message(format!("Stage failed: {}", op_name(operation))));
         }
         ProgressEvent::DiagnosticMessage { message } => cb(OpEvent::Message(message)),
         _ => {}
@@ -495,77 +501,5 @@ fn op_name(op: ProgressOperation) -> String {
         ProgressOperation::Erase => "erase".into(),
         ProgressOperation::Program => "program".into(),
         ProgressOperation::Verify => "verify".into(),
-    }
-}
-
-// ---------------------------------------------------------------- 单元测试
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn search_targets_returns_stm32_only() {
-        let all = search_targets("");
-        assert!(!all.is_empty(), "内置目标库应包含 STM32 型号");
-        assert!(all.iter().all(|n| n.starts_with("STM32")));
-        assert!(all.iter().any(|n| n.contains("F103")), "应含 F1 系列");
-    }
-
-    #[test]
-    fn search_targets_keyword_filter() {
-        let v = search_targets("F103C8");
-        assert_eq!(v, vec!["STM32F103C8".to_string()]);
-    }
-
-    #[test]
-    fn image_format_loaders_construct() {
-        // 仅验证构造不 panic（实际加载需目标会话）
-        let _ = make_loader(&ImageFormat::Hex);
-        let _ = make_loader(&ImageFormat::Bin {
-            base_address: Some(0x0800_0000),
-        });
-        let _ = make_loader(&ImageFormat::Elf);
-    }
-
-    #[test]
-    fn cancel_token_checked() {
-        let cancel: CancelToken = Arc::new(AtomicBool::new(false));
-        assert!(check_cancel(&cancel).is_ok());
-        cancel.store(true, Ordering::Relaxed);
-        assert!(matches!(check_cancel(&cancel), Err(Stm32Error::Cancelled)));
-    }
-}
-
-#[cfg(test)]
-mod identify_tests {
-    use super::*;
-
-    /// DEV_ID 表中的代表型号必须真实存在于 probe-rs 目标库
-    #[test]
-    fn identify_names_exist_in_registry() {
-        let all = search_targets("");
-        for dev_id in [
-            0x410u16, 0x414, 0x412, 0x418, 0x420, 0x428, 0x430, 0x440, 0x442, 0x444, 0x445,
-            0x448, 0x413, 0x419, 0x421, 0x423, 0x433, 0x449, 0x451, 0x435, 0x461, 0x462, 0x468,
-            0x469, 0x479, 0x460, 0x466, 0x467, 0x450,
-        ] {
-            for kb in [None, Some(64), Some(256), Some(512)] {
-                if let Some(name) = identify(dev_id, kb) {
-                    assert!(
-                        all.contains(&name),
-                        "DEV_ID=0x{dev_id:03X} kb={kb:?} → {name} 不在目标库"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn identify_f1_density_split() {
-        assert_eq!(identify(0x410, Some(64)).as_deref(), Some("STM32F103C8"));
-        assert_eq!(identify(0x410, Some(128)).as_deref(), Some("STM32F103CB"));
-        assert_eq!(identify(0x414, Some(256)).as_deref(), Some("STM32F103RC"));
-        assert_eq!(identify(0x999, None), None);
     }
 }

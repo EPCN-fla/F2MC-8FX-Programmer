@@ -4,10 +4,56 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// 保存普通窗口的客户区逻辑尺寸。最大化、最小化不覆盖还原尺寸。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowState {
+    size: [f32; 2],
+    maximized: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self { size: [980.0, 640.0], maximized: false }
+    }
+}
+
+impl WindowState {
+    const MIN: [f32; 2] = [860.0, 560.0];
+
+    fn valid(size: [f32; 2]) -> bool {
+        size.into_iter().zip(Self::MIN).all(|(v, min)| (min..=16384.0).contains(&v))
+    }
+
+    pub fn viewport(&self) -> egui::ViewportBuilder {
+        let size = if Self::valid(self.size) { self.size } else { Self::default().size };
+        egui::ViewportBuilder::default()
+            .with_title("F2MC Studio")
+            .with_inner_size(size)
+            .with_min_inner_size(Self::MIN)
+            .with_maximized(self.maximized)
+    }
+
+    pub fn observe(&mut self, viewport: &egui::ViewportInfo, size: egui::Vec2) {
+        if viewport.minimized == Some(true) || viewport.fullscreen == Some(true) {
+            return;
+        }
+        if let Some(maximized) = viewport.maximized {
+            self.maximized = maximized;
+        }
+        if !self.maximized && Self::valid(size.into()) {
+            self.size = size.into();
+        }
+    }
+}
+
 /// GUI 设置（ron 持久化，启动恢复上次配置）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub window: WindowState,
+    /// 缺省及旧版设置均使用英语。
+    pub chinese: bool,
     /// 深色主题开关
     pub dark_theme: bool,
     /// 上次选中的型号名（896.csv 全表）
@@ -29,6 +75,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            window: WindowState::default(),
+            chinese: false,
             dark_theme: false, // 默认浅色（工业浅色主题）
             chip_name: "MB95F636H".into(),
             last_hex: String::new(),
