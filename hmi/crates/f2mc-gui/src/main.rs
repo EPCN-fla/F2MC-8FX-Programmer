@@ -72,31 +72,12 @@ fn configure_windows_presentation(config: &mut eframe::WgpuConfiguration) {
     }
 }
 
-/// 程序化生成 32×32 RGBA 图标（工业蓝底 + 白色 F）
+/// 嵌入 64×64 RGBA 图标（与 f2mc.ico 同源；避免运行时解码 PNG 触发 libpng iCCP 警告）
 fn app_icon() -> egui::IconData {
-    const W: usize = 32;
-    let mut rgba = vec![0u8; W * W * 4];
-    for y in 0..W {
-        for x in 0..W {
-            let i = (y * W + x) * 4;
-            let border = x < 2 || y < 2 || x >= W - 2 || y >= W - 2;
-            let glyph = (9..=11).contains(&x) && (7..=25).contains(&y)
-                || (9..=22).contains(&x) && (7..=9).contains(&y)
-                || (9..=19).contains(&x) && (15..=17).contains(&y);
-            let (r, g, b): (u8, u8, u8) = if glyph {
-                (255, 255, 255)
-            } else if border {
-                (0x14, 0x3A, 0x5E)
-            } else {
-                (0x1F, 0x5F, 0xA8)
-            };
-            rgba[i] = r;
-            rgba[i + 1] = g;
-            rgba[i + 2] = b;
-            rgba[i + 3] = 255;
-        }
-    }
-    egui::IconData { rgba, width: W as u32, height: W as u32 }
+    const SIDE: u32 = 64;
+    const RAW: &[u8] = include_bytes!("../assets/icon-64.rgba");
+    debug_assert_eq!(RAW.len(), (SIDE * SIDE * 4) as usize);
+    egui::IconData { rgba: RAW.to_vec(), width: SIDE, height: SIDE }
 }
 
 /// 加载 CJK 字体（egui 默认字体无中文字形），按候选路径顺序尝试
@@ -134,4 +115,20 @@ fn load_cjk_fonts(ctx: &egui::Context) {
         return;
     }
     tracing::warn!("{}", tr("No CJK font found; Chinese text may not render", "未找到中日韩字体，中文可能无法显示"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_icon_is_valid_64x64_rgba() {
+        let icon = app_icon();
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        assert_eq!(icon.rgba[3], 0);
+        let center = (32 * 64 + 32) * 4;
+        assert_eq!(icon.rgba[center + 3], 255);
+    }
 }
