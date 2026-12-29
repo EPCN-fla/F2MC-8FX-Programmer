@@ -16,9 +16,9 @@ BEGIN
             VALUE "CompanyName", "F2MC Studio Project"
             VALUE "FileDescription", "F2MC-8FX Programmer CLI (OpenOCD-compatible)"
             VALUE "FileVersion", "0.3.0.0"
-            VALUE "InternalName", "f2mc-programmer-cli"
+            VALUE "InternalName", "f2mc-studio-cli"
             VALUE "LegalCopyright", "Copyright (c) 2026"
-            VALUE "OriginalFilename", "f2mc-programmer-cli.exe"
+            VALUE "OriginalFilename", "f2mc-studio-cli.exe"
             VALUE "ProductName", "F2MC Studio"
             VALUE "ProductVersion", "0.3.0.0"
         END

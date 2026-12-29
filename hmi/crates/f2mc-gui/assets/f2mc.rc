@@ -16,9 +16,9 @@ BEGIN
             VALUE "CompanyName", "F2MC Studio Project"
             VALUE "FileDescription", "F2MC-8FX/STM32 Programmer Host (GUI)"
             VALUE "FileVersion", "0.3.0.0"
-            VALUE "InternalName", "f2mc-programmer-gui"
+            VALUE "InternalName", "f2mc-studio-gui"
             VALUE "LegalCopyright", "Copyright (c) 2026"
-            VALUE "OriginalFilename", "f2mc-programmer-gui.exe"
+            VALUE "OriginalFilename", "f2mc-studio-gui.exe"
             VALUE "ProductName", "F2MC Studio"
             VALUE "ProductVersion", "0.3.0.0"
         END
