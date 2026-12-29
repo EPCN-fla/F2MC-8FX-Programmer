@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "f2mc-programmer-cli"
+name = "f2mc-studio-cli"
 path = "src/main.rs"
 
 [dependencies]

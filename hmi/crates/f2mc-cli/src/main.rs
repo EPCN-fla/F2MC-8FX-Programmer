@@ -1,16 +1,16 @@
-//! f2mc-programmer-cli —— F2MC-8FX 烧录命令行（复用 f2mc-core 全流程）
+//! f2mc-studio-cli —— F2MC-8FX 烧录命令行（复用 f2mc-core 全流程）
 //!
 //! 两种用法：
 //!
 //! 1) 原生子命令（脚本/CI/VS Code 插件直接调用）：
-//!    f2mc-programmer-cli probes
-//!    f2mc-programmer-cli program <image.hex|.mhx> [--chip MB95F636H] [--secure] [--reset|--no-reset]
-//!    f2mc-programmer-cli verify  <image> [--chip MB95F636H]
-//!    f2mc-programmer-cli erase
-//!    f2mc-programmer-cli readout <out.hex>
+//!    f2mc-studio-cli probes
+//!    f2mc-studio-cli program <image.hex|.mhx> [--chip MB95F636H] [--secure] [--reset|--no-reset]
+//!    f2mc-studio-cli verify  <image> [--chip MB95F636H]
+//!    f2mc-studio-cli erase
+//!    f2mc-studio-cli readout <out.hex>
 //!
 //! 2) OpenOCD 兼容外壳（当 openocd 用）：
-//!    f2mc-programmer-cli --openocd -s <dir> -f <cfg> -c "program app.hex verify reset exit"
+//!    f2mc-studio-cli --openocd -s <dir> -f <cfg> -c "program app.hex verify reset exit"
 //!    日志输出采用 OpenOCD 风格的 "Info :"/"Error :" 前缀，退出码 0=成功。
 //!
 //! ⚠ 纯 OpenOCD TCL 无法烧录 F2MC：`cmsis-dap cmd` 只把响应打进日志、不返回给
@@ -287,7 +287,7 @@ fn run_openocd_shim(argv: &[String]) -> Result<(), String> {
         }
     }
     validate_shim_commands(&cmds)?;
-    info("f2mc-programmer-cli OpenOCD 兼容模式（F2MC vendor 协议桥接）");
+    info("f2mc-studio-cli OpenOCD 兼容模式（F2MC vendor 协议桥接）");
 
     // -f cfg：解析 set F2MC_CHIP / F2MC_SECURE / F2MC_RESET（环境变量已作默认值）
     if let Some(p) = &cfg_path {
@@ -352,18 +352,18 @@ fn load_cfg(path: &str, a: &mut Args) -> Result<(), String> {
 
 fn usage() {
     eprintln!(
-        "f2mc-programmer-cli —— F2MC-8FX 烧录命令行（OpenOCD 兼容）
+        "f2mc-studio-cli —— F2MC-8FX 烧录命令行（OpenOCD 兼容）
 
 用法：
-  f2mc-programmer-cli probes
-  f2mc-programmer-cli program <image.hex|.mhx> [--chip MB95F636H] [--secure] [--reset|--no-reset]
-  f2mc-programmer-cli verify  <image> [--chip MB95F636H]
-  f2mc-programmer-cli erase
-  f2mc-programmer-cli recover
-  f2mc-programmer-cli readout <out.hex>
+  f2mc-studio-cli probes
+  f2mc-studio-cli program <image.hex|.mhx> [--chip MB95F636H] [--secure] [--reset|--no-reset]
+  f2mc-studio-cli verify  <image> [--chip MB95F636H]
+  f2mc-studio-cli erase
+  f2mc-studio-cli recover
+  f2mc-studio-cli readout <out.hex>
 
 OpenOCD 兼容外壳（把本程序当 openocd 调用）：
-  f2mc-programmer-cli --openocd -s <dir> -f <cfg> -c \"program app.hex verify reset exit\"
+  f2mc-studio-cli --openocd -s <dir> -f <cfg> -c \"program app.hex verify reset exit\"
 
 环境变量 F2MC_CHIP 指定默认型号（默认 {DEFAULT_CHIP}）；型号经 SET_CHIP 下发编程器，
 固件按系列匹配内嵌 DA（docs/DA 结构解析.md）。"
@@ -373,7 +373,7 @@ OpenOCD 兼容外壳（把本程序当 openocd 调用）：
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.len() == 1 && matches!(argv[0].as_str(), "--version" | "-V") {
-        println!("f2mc-programmer-cli {}", env!("CARGO_PKG_VERSION"));
+        println!("f2mc-studio-cli {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     if argv.is_empty() || argv.iter().any(|arg| matches!(arg.as_str(), "-h" | "--help")) {

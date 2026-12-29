@@ -9,7 +9,7 @@ license.workspace = true
 embed-resource = "3"
 
 [[bin]]
-name = "f2mc-programmer-gui"
+name = "f2mc-studio-gui"
 path = "src/main.rs"
 
 [dependencies]
